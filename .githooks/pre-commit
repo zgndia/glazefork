@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+staged_rs=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs')
+if [ -n "$staged_rs" ]; then
+  echo "Running cargo fmt --check on staged Rust changes..."
+  cargo fmt --check
+fi
