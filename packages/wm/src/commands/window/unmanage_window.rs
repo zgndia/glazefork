@@ -2,6 +2,7 @@ use anyhow::Context;
 use wm_common::{WindowState, WmEvent};
 
 use crate::{
+  animations::AnimationKind,
   commands::container::{
     detach_container, flatten_child_split_containers,
     set_focused_descendant,
@@ -18,6 +19,23 @@ pub fn unmanage_window(
 ) -> anyhow::Result<()> {
   // Create iterator of parent, grandparent, and great-grandparent.
   let ancestors = window.ancestors().take(3).collect::<Vec<_>>();
+
+  // Stop any running animations before unmanaging so an in-flight proxy
+  // move or focus fade can't race with teardown.
+  state
+    .animations
+    .cancel(window.native().id(), AnimationKind::Focus);
+  state
+    .animations
+    .cancel(window.native().id(), AnimationKind::Move);
+
+  if state
+    .prev_effects_window
+    .as_ref()
+    .is_some_and(|prev| prev.id() == window.id())
+  {
+    state.prev_effects_window = None;
+  }
 
   // Get container to switch focus to after the window has been removed.
   let focus_target = state.focus_target_after_removal(&window.clone());

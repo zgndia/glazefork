@@ -1,8 +1,17 @@
 use anyhow::Context;
 use tracing::info;
+#[cfg(target_os = "windows")]
+use wm_common::WindowState;
 use wm_common::{DisplayState, WindowRuleEvent, WmEvent};
 use wm_platform::NativeWindow;
 
+#[cfg(target_os = "windows")]
+use crate::{
+  commands::general::{
+    confirm_fullscreen_taskbar, is_native_borderless_fullscreen,
+  },
+  traits::PositionGetters,
+};
 use crate::{
   commands::{
     container::set_focused_descendant, window::run_window_rules,
@@ -22,6 +31,34 @@ pub fn handle_window_focused(
   let found_window = state.window_from_native(native_window);
   let focused_container =
     state.focused_container().context("No focused container.")?;
+
+  // Keep the Windows taskbar hidden behind fullscreen and borderless
+  // fullscreen windows (including ignored/unmanaged ones) whenever they
+  // become the foreground window.
+  #[cfg(target_os = "windows")]
+  {
+    let monitor_rect = state
+      .nearest_monitor(native_window)
+      .and_then(|m| m.to_rect().ok());
+    let is_explicit_fs = found_window.as_ref().is_some_and(|w| {
+      matches!(w.state(), WindowState::Fullscreen(ref s) if !s.maximized)
+        && w.display_state() != DisplayState::Hiding
+    });
+    let is_borderless = monitor_rect.as_ref().is_some_and(|mr| {
+      is_native_borderless_fullscreen(native_window, mr)
+    });
+
+    if is_explicit_fs || is_borderless {
+      confirm_fullscreen_taskbar(
+        native_window.clone(),
+        monitor_rect,
+        is_explicit_fs,
+      );
+      if let Some(w) = &found_window {
+        w.set_has_marked_fullscreen(true);
+      }
+    }
+  }
 
   // Update the focus sync state. If the OS focused window is not same as
   // the WM's focused container, then the focus is not synced.
@@ -99,6 +136,18 @@ pub fn handle_window_focused(
     state.emit_event(WmEvent::FocusChanged {
       focused_container: window.to_dto()?,
     });
+  } else if !state.ignored_windows.contains(native_window)
+    && !native_window.is_desktop_window().unwrap_or(false)
+  {
+    // Adopt visible manageable windows that slipped past
+    // `EVENT_OBJECT_SHOW` (e.g. WinUI 3 / Windows Terminal briefly cloaked
+    // on spawn) or were transiently unmanaged.
+    crate::commands::window::manage_window(
+      native_window.clone(),
+      None,
+      state,
+      config,
+    )?;
   }
 
   Ok(())
