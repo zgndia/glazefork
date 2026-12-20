@@ -186,6 +186,14 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn is_window_visible(&self) -> bool;
 
+  /// Whether the window uses Windows 11's Acrylic system backdrop
+  /// (`DWMWA_SYSTEMBACKDROP_TYPE == DWMSBT_TRANSIENTWINDOW`).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn has_acrylic_backdrop(&self) -> bool;
+
   /// Returns the raw `DWMWA_CLOAKED` reason bitmask (`0` if uncloaked).
   ///
   /// # Platform-specific
@@ -397,6 +405,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn is_window_visible(&self) -> bool {
     self.inner.is_window_visible()
+  }
+
+  fn has_acrylic_backdrop(&self) -> bool {
+    self.inner.has_acrylic_backdrop()
   }
 
   fn cloaked_reason(&self) -> crate::Result<u32> {

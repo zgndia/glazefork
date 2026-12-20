@@ -909,19 +909,20 @@ fn reposition_window(
               config,
             );
 
-            // For visible resizing animations with no start delay, use a
-            // 165Hz GPU-composited DWM thumbnail proxy so the real window
-            // only resizes once behind the scenes and is immune to app
-            // UI-thread stalls. Position-only slides (such as workspace
-            // switches) animate the real window directly via `SWP_NOSIZE`
-            // so native Acrylic/Mica backdrops, active shadows, and
-            // `tacky-borders` remain live from Frame 1.
+            // For visible animations with no start delay, use a 165Hz
+            // GPU-composited DWM thumbnail proxy so Electron/Chromium
+            // UI-thread stalls can't hitch frame pacing. Position-only
+            // slides of Acrylic windows keep direct `SWP_NOSIZE` moves
+            // because `DwmRegisterThumbnail` bypasses Acrylic blur.
             let mut started_proxy = false;
             if let Some(ref start) = move_start {
+              let has_acrylic_backdrop =
+                window.native().has_acrylic_backdrop();
               if should_use_proxy_move(
                 is_visible,
                 start.delay,
                 start.animate_size,
+                has_acrylic_backdrop,
               ) {
                 let native_clone = window.native().clone();
                 if let Some(restore_opacity) =
@@ -1113,16 +1114,17 @@ const INITIAL_PLACEMENT_SETTLE_DURATION: Duration =
 /// Returns whether a move animation should use a GPU-composited DWM
 /// thumbnail proxy overlay.
 ///
-/// Only immediate, visible resizing moves use a proxy so position-only
-/// slides (such as workspace switches) keep real Acrylic/Mica backdrops,
-/// active shadows, and `tacky-borders` live from Frame 1.
+/// Uses a proxy for all immediate, visible animations except
+/// position-only slides of Acrylic windows (since `DwmRegisterThumbnail`
+/// bypasses Windows 11 Acrylic backdrop blur).
 #[cfg(target_os = "windows")]
 fn should_use_proxy_move(
   is_visible: bool,
   delay: Duration,
   animate_size: bool,
+  has_acrylic_backdrop: bool,
 ) -> bool {
-  is_visible && delay.is_zero() && animate_size
+  is_visible && delay.is_zero() && (animate_size || !has_acrylic_backdrop)
 }
 
 /// Converts an outer window rect (including invisible shadow borders) to
@@ -2826,14 +2828,17 @@ mod tests {
   }
 
   #[test]
-  fn uses_proxy_move_only_for_visible_immediate_resizes() {
-    assert!(should_use_proxy_move(true, Duration::ZERO, true));
-    assert!(!should_use_proxy_move(true, Duration::ZERO, false));
+  fn uses_proxy_move_except_for_acrylic_position_only_slides() {
+    assert!(should_use_proxy_move(true, Duration::ZERO, true, false));
+    assert!(should_use_proxy_move(true, Duration::ZERO, true, true));
+    assert!(should_use_proxy_move(true, Duration::ZERO, false, false));
+    assert!(!should_use_proxy_move(true, Duration::ZERO, false, true));
     assert!(!should_use_proxy_move(
       true,
       Duration::from_millis(80),
-      true
+      true,
+      false
     ));
-    assert!(!should_use_proxy_move(false, Duration::ZERO, true));
+    assert!(!should_use_proxy_move(false, Duration::ZERO, true, false));
   }
 }

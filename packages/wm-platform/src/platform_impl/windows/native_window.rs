@@ -11,7 +11,7 @@ use windows::{
         DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
         DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
-        DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+        DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DWMWINDOWATTRIBUTE,
       },
       Gdi::{
         RedrawWindow, HRGN, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
@@ -792,6 +792,27 @@ impl NativeWindow {
   /// Implements [`NativeWindowWindowsExt::is_window_visible`].
   pub(crate) fn is_window_visible(&self) -> bool {
     unsafe { IsWindowVisible(self.hwnd()) }.as_bool()
+  }
+
+  /// Implements [`NativeWindowWindowsExt::has_acrylic_backdrop`].
+  pub(crate) fn has_acrylic_backdrop(&self) -> bool {
+    const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE =
+      DWMWINDOWATTRIBUTE(38);
+    const DWMSBT_TRANSIENTWINDOW: u32 = 3;
+
+    let mut backdrop = 0u32;
+    #[allow(clippy::cast_possible_truncation)]
+    let ok = unsafe {
+      DwmGetWindowAttribute(
+        self.hwnd(),
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        std::ptr::from_mut::<u32>(&mut backdrop).cast(),
+        std::mem::size_of::<u32>() as u32,
+      )
+    }
+    .is_ok();
+
+    ok && backdrop == DWMSBT_TRANSIENTWINDOW
   }
 
   /// Implements [`NativeWindowWindowsExt::cloaked_reason`].
