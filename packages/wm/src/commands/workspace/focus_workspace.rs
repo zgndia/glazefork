@@ -1,5 +1,6 @@
 use anyhow::Context;
 use tracing::info;
+use wm_common::{DisplayState, WindowState};
 
 use super::activate_workspace;
 use crate::{
@@ -8,7 +9,7 @@ use crate::{
     container::set_focused_descendant, workspace::deactivate_workspace,
   },
   models::WorkspaceTarget,
-  traits::CommonGetters,
+  traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -66,12 +67,27 @@ pub fn focus_workspace(
     set_focused_descendant(&container_to_focus, None);
     state.pending_sync.queue_focus_change();
 
-    // Slide in the windows of the workspace being displayed, from the
-    // side of the switch.
+    // Animate the outgoing workspace out first, then slide in the newly
+    // displayed workspace from the side of the switch.
+    let has_outgoing_windows = displayed_workspace
+      .descendants()
+      .filter_map(|container| container.as_window_container().ok())
+      .any(|window| {
+        matches!(
+          window.display_state(),
+          DisplayState::Shown | DisplayState::Showing
+        ) && matches!(
+          window.state(),
+          WindowState::Tiling | WindowState::Floating(_)
+        )
+      });
+
     state.pending_workspace_slide = WorkspaceSlide::new(
+      displayed_workspace.id(),
       target_workspace.id(),
       config.workspace_config_index(&displayed_workspace.config().name),
       config.workspace_config_index(&target_workspace.config().name),
+      has_outgoing_windows,
     );
 
     // Display the workspace to switch focus to.

@@ -29,6 +29,7 @@ pub fn move_animation_steps(
   animate_size: bool,
   delay: Duration,
   uncloak_on_start: bool,
+  focus_on_start: bool,
 ) -> AnimationSteps {
   let frame_native = native.clone();
   let frame_to = to.clone();
@@ -40,6 +41,13 @@ pub fn move_animation_steps(
     Box::new(move || {
       if let Err(err) = start_native.set_cloaked(false) {
         tracing::warn!("Failed to uncloak window: {err}");
+      }
+      if focus_on_start {
+        if let Err(err) = start_native.focus() {
+          tracing::debug!(
+            "Failed to focus window on animation start: {err}"
+          );
+        }
       }
     }) as FinishFn
   });

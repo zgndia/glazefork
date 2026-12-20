@@ -99,12 +99,30 @@ pub struct ProxyMoveSpec {
   pub from_visible: Rect,
   pub to_visible: Rect,
   pub to_outer: Rect,
+  pub delay: Duration,
   pub move_duration: Duration,
   pub total_duration: Duration,
   pub easing: AnimationEasing,
   pub top_most: bool,
   pub thumb_opacity: u8,
   pub restore_opacity: Option<u8>,
+  pub border_color: Option<Color>,
+  pub uncloak_on_start: bool,
+  pub focus_on_start: bool,
+  pub fade_in: bool,
+}
+
+/// Parameters for a GPU-composited DWM thumbnail proxy slide/fade-out
+/// animation for an outgoing workspace window.
+#[cfg(target_os = "windows")]
+pub struct ProxyExitSpec {
+  pub native: NativeWindow,
+  pub from_visible: Rect,
+  pub to_visible: Rect,
+  pub duration: Duration,
+  pub easing: AnimationEasing,
+  pub top_most: bool,
+  pub thumb_opacity: u8,
   pub border_color: Option<Color>,
 }
 
@@ -126,13 +144,16 @@ struct ProxyAppearance {
   thumb_opacity: u8,
   restore_opacity: Option<u8>,
   border_color: Option<Color>,
+  appearance_overridden: bool,
 }
 
 #[cfg(target_os = "windows")]
 struct ProxySharedState {
   current_visible: Arc<Mutex<Rect>>,
   appearance: Arc<Mutex<ProxyAppearance>>,
+  is_proxy_move: bool,
   proxy_active: Arc<AtomicBool>,
+  proxy_released: Arc<AtomicBool>,
   cancelled: Arc<AtomicBool>,
   done: Arc<AtomicBool>,
 }
@@ -230,16 +251,36 @@ struct ProxyDriverEntry {
   last_visible: Rect,
   to_outer: Rect,
   started_at: Instant,
+  delay: Duration,
+  began: bool,
   move_duration: Duration,
   total_duration: Duration,
   easing: AnimationEasing,
+  top_most: bool,
+  uncloak_on_start: bool,
+  focus_on_start: bool,
+  fade_in: bool,
   shared: ProxySharedState,
+}
+
+#[cfg(target_os = "windows")]
+struct ProxyExitDriverEntry {
+  from_visible: Rect,
+  to_visible: Rect,
+  started_at: Instant,
+  duration: Duration,
+  easing: AnimationEasing,
+  thumb_opacity: u8,
+  border_color: Option<Color>,
+  cancelled: Arc<AtomicBool>,
+  done: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "windows")]
 enum DriverEntry {
   Steps(StepsDriverEntry),
   Proxy(ProxyDriverEntry),
+  ProxyExit(ProxyExitDriverEntry),
 }
 
 #[cfg(target_os = "windows")]
@@ -253,6 +294,10 @@ impl DriverEntry {
       Self::Proxy(entry) => {
         entry.shared.done.load(Ordering::Acquire)
           || entry.shared.cancelled.load(Ordering::Acquire)
+      }
+      Self::ProxyExit(entry) => {
+        entry.done.load(Ordering::Acquire)
+          || entry.cancelled.load(Ordering::Acquire)
       }
     }
   }
@@ -304,7 +349,17 @@ impl DriverClient {
     cvar.notify_one();
   }
 
-  fn acquire_proxy_sync(&self, token: u64, spec: &ProxyMoveSpec) -> bool {
+  fn acquire_proxy_sync(
+    &self,
+    token: u64,
+    src: NativeWindow,
+    visible_rect: Rect,
+    opacity: u8,
+    overlay_alpha: u8,
+    border_color: Option<Color>,
+    top_most: bool,
+    manage_tacky_border: bool,
+  ) -> bool {
     let (tx, rx) = mpsc::sync_channel(1);
     let (mutex, cvar) = &*self.shared;
     {
@@ -314,13 +369,13 @@ impl DriverClient {
       }
       state.commands.push_back(DriverCommand::AcquireProxy {
         token,
-        src: spec.native.clone(),
-        visible_rect: spec.from_visible.clone(),
-        opacity: spec.thumb_opacity,
-        overlay_alpha: u8::MAX,
-        border_color: spec.border_color.clone(),
-        top_most: spec.top_most,
-        manage_tacky_border: true,
+        src,
+        visible_rect,
+        opacity,
+        overlay_alpha,
+        border_color,
+        top_most,
+        manage_tacky_border,
         reply: tx,
       });
       cvar.notify_one();
@@ -565,10 +620,86 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
             finished_tokens.push(token);
             continue;
           }
+          let elapsed_since_start =
+            now.saturating_duration_since(p.started_at);
+          if elapsed_since_start < p.delay {
+            continue;
+          }
 
-          let elapsed = now.saturating_duration_since(p.started_at);
-          if elapsed < p.move_duration {
-            let prog = progress(elapsed, p.move_duration);
+          if !p.began {
+            p.began = true;
+            let (thumb_opacity, border_color) = {
+              let mut guard = lock(&p.shared.appearance);
+              if !guard.appearance_overridden {
+                if let Some(fresh_restore) = p.native.layered_alpha_state()
+                {
+                  guard.restore_opacity = fresh_restore;
+                  guard.thumb_opacity = fresh_restore.unwrap_or(u8::MAX);
+                }
+              }
+              (guard.thumb_opacity, guard.border_color.clone())
+            };
+            let initial_overlay_alpha =
+              if p.fade_in { 0 } else { u8::MAX };
+            let initial_border = if p.fade_in {
+              None
+            } else {
+              border_color.as_ref()
+            };
+            let acquired = proxy_pool.acquire(
+              &p.native,
+              &p.from_visible,
+              thumb_opacity,
+              initial_overlay_alpha,
+              initial_border,
+              p.top_most,
+              true,
+            );
+            if let Some(handle) = acquired {
+              if p
+                .native
+                .set_transparency(&OpacityValue::from_alpha(0))
+                .is_ok()
+              {
+                proxy_handles.insert(token, handle);
+                proxy_natives.insert(token, p.native.clone());
+                p.shared.proxy_active.store(true, Ordering::Release);
+                if p.uncloak_on_start {
+                  let _ = p.native.set_cloaked(false);
+                }
+                if p.focus_on_start {
+                  let _ = p.native.focus();
+                }
+              } else {
+                proxy_pool.release(handle);
+                p.shared.proxy_released.store(true, Ordering::Release);
+                if p.uncloak_on_start {
+                  let _ = p.native.set_cloaked(false);
+                }
+                if p.focus_on_start {
+                  let _ = p.native.focus();
+                }
+                p.shared.done.store(true, Ordering::Release);
+                finished_tokens.push(token);
+                continue;
+              }
+            } else {
+              p.shared.proxy_released.store(true, Ordering::Release);
+              if p.uncloak_on_start {
+                let _ = p.native.set_cloaked(false);
+              }
+              if p.focus_on_start {
+                let _ = p.native.focus();
+              }
+              p.shared.done.store(true, Ordering::Release);
+              finished_tokens.push(token);
+              continue;
+            }
+          }
+
+          let active_elapsed = elapsed_since_start.saturating_sub(p.delay);
+          if active_elapsed < p.move_duration {
+            let prog = progress(active_elapsed, p.move_duration);
             let eased = p.easing.apply(prog);
             let rect =
               interpolate_rect(&p.from_visible, &p.to_visible, eased);
@@ -577,21 +708,39 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
               p.last_visible = rect.clone();
             }
 
+            let overlay_alpha = if p.fade_in {
+              #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+              )]
+              let alpha = ((prog / 0.6).min(1.0) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+              alpha
+            } else {
+              u8::MAX
+            };
+
             let (thumb_opacity, border_color) = {
               let guard = lock(&p.shared.appearance);
               (guard.thumb_opacity, guard.border_color.clone())
+            };
+            let effective_border = if p.fade_in && overlay_alpha < 128 {
+              None
+            } else {
+              border_color.as_ref()
             };
             if let Some(handle) = proxy_handles.get_mut(&token) {
               proxy_pool.update(
                 handle,
                 &rect,
                 thumb_opacity,
-                u8::MAX,
-                border_color.as_ref(),
+                overlay_alpha,
+                effective_border,
               );
             }
           } else {
-            // Restore the real window's opacity/state first and then
+            // Glide completed: restore real window opacity first, then
             // release the overlay so there is never a blank frame.
             if let Some(handle) = proxy_handles.remove(&token) {
               proxy_natives.remove(&token);
@@ -600,6 +749,7 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
               restore_window_opacity(&p.native, restore_opacity);
               proxy_pool.release(handle);
               p.shared.proxy_active.store(false, Ordering::Release);
+              p.shared.proxy_released.store(true, Ordering::Release);
             }
 
             // Guard target outer frame during any trailing settle tail
@@ -616,10 +766,41 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
               }
             }
 
-            if elapsed >= p.total_duration {
+            if active_elapsed >= p.total_duration {
               p.shared.done.store(true, Ordering::Release);
               finished_tokens.push(token);
             }
+          }
+        }
+        DriverEntry::ProxyExit(p) => {
+          if p.cancelled.load(Ordering::Acquire) {
+            finished_tokens.push(token);
+            continue;
+          }
+
+          let elapsed = now.saturating_duration_since(p.started_at);
+          if elapsed < p.duration {
+            let prog = progress(elapsed, p.duration);
+            let eased = p.easing.apply(prog);
+            let rect =
+              interpolate_rect(&p.from_visible, &p.to_visible, eased);
+            // The outgoing window slides out fully opaque; it must never
+            // turn transparent during the switch.
+            if let Some(handle) = proxy_handles.get_mut(&token) {
+              proxy_pool.update(
+                handle,
+                &rect,
+                p.thumb_opacity,
+                u8::MAX,
+                p.border_color.as_ref(),
+              );
+            }
+          } else {
+            if let Some(handle) = proxy_handles.remove(&token) {
+              proxy_pool.release(handle);
+            }
+            p.done.store(true, Ordering::Release);
+            finished_tokens.push(token);
           }
         }
       }
@@ -788,8 +969,12 @@ impl WindowAnimations {
   /// `window_id`, hiding the real window via `LWA_ALPHA = 0` while the
   /// overlay glides smoothly from `from_visible` to `to_visible`.
   ///
-  /// Returns `false` if the proxy could not be initialized (the caller
-  /// should fall back to direct `SetWindowPos` animation).
+  /// When `spec.delay` is non-zero, acquisition and unhiding are deferred
+  /// to the driver thread at `t = spec.delay` so outgoing workspace
+  /// animations can finish cleanly first.
+  ///
+  /// Returns `false` if an immediate proxy could not be initialized (the
+  /// caller should fall back to direct `SetWindowPos` animation).
   #[cfg(target_os = "windows")]
   pub fn start_proxy_move(
     &mut self,
@@ -808,19 +993,32 @@ impl WindowAnimations {
     }
 
     let token = self.alloc_token();
-    if !self.ensure_driver().acquire_proxy_sync(token, &spec) {
-      return false;
-    }
+    let is_delayed = !spec.delay.is_zero();
+    if !is_delayed {
+      let initial_overlay_alpha = if spec.fade_in { 0 } else { u8::MAX };
+      if !self.ensure_driver().acquire_proxy_sync(
+        token,
+        spec.native.clone(),
+        spec.from_visible.clone(),
+        spec.thumb_opacity,
+        initial_overlay_alpha,
+        spec.border_color.clone(),
+        spec.top_most,
+        true,
+      ) {
+        return false;
+      }
 
-    // Real window becomes invisible only after the overlay is already
-    // visible over `from_visible` pixel-for-pixel.
-    if spec
-      .native
-      .set_transparency(&OpacityValue::from_alpha(0))
-      .is_err()
-    {
-      self.ensure_driver().release_proxy_no_restore_sync(token);
-      return false;
+      // Real window becomes invisible only after the overlay is already
+      // visible over `from_visible` pixel-for-pixel.
+      if spec
+        .native
+        .set_transparency(&OpacityValue::from_alpha(0))
+        .is_err()
+      {
+        self.ensure_driver().release_proxy_no_restore_sync(token);
+        return false;
+      }
     }
 
     let current_visible = Arc::new(Mutex::new(spec.from_visible.clone()));
@@ -828,8 +1026,10 @@ impl WindowAnimations {
       thumb_opacity: spec.thumb_opacity,
       restore_opacity: spec.restore_opacity,
       border_color: spec.border_color,
+      appearance_overridden: false,
     }));
-    let proxy_active = Arc::new(AtomicBool::new(true));
+    let proxy_active = Arc::new(AtomicBool::new(!is_delayed));
+    let proxy_released = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
 
@@ -839,14 +1039,18 @@ impl WindowAnimations {
     let shared_for_driver = ProxySharedState {
       current_visible: Arc::clone(&current_visible),
       appearance: Arc::clone(&appearance),
+      is_proxy_move: true,
       proxy_active: Arc::clone(&proxy_active),
+      proxy_released: Arc::clone(&proxy_released),
       cancelled: Arc::clone(&cancelled),
       done: Arc::clone(&done),
     };
     let shared_for_running = ProxySharedState {
       current_visible,
       appearance,
+      is_proxy_move: true,
       proxy_active,
+      proxy_released,
       cancelled: Arc::clone(&cancelled),
       done: Arc::clone(&done),
     };
@@ -861,9 +1065,15 @@ impl WindowAnimations {
         last_visible,
         to_outer: spec.to_outer,
         started_at: now,
+        delay: spec.delay,
+        began: !is_delayed,
         move_duration: spec.move_duration,
         total_duration,
         easing: spec.easing,
+        top_most: spec.top_most,
+        uncloak_on_start: spec.uncloak_on_start,
+        focus_on_start: spec.focus_on_start,
+        fade_in: spec.fade_in,
         shared: shared_for_driver,
       }),
     );
@@ -877,8 +1087,95 @@ impl WindowAnimations {
         done,
         cancelled,
         target: Some(target),
+        starts_at: now + spec.delay,
+        settles_at: now + spec.delay + total_duration + SETTLE_TIME,
+      },
+    );
+
+    true
+  }
+
+  /// Starts a 165Hz GPU-composited DWM thumbnail proxy slide/fade-out for
+  /// an outgoing workspace window without touching the real window's
+  /// opacity or `tacky-borders`.
+  ///
+  /// The overlay is positioned over `spec.from_visible` before returning
+  /// so the caller can immediately cloak the real window.
+  #[cfg(target_os = "windows")]
+  pub fn start_proxy_exit(
+    &mut self,
+    window_id: WindowId,
+    spec: ProxyExitSpec,
+  ) -> bool {
+    self.cancel(window_id, AnimationKind::Move);
+
+    let now = Instant::now();
+    self.running.retain(|_, animation| {
+      !animation.is_finished() || now < animation.settles_at
+    });
+
+    if spec.duration.is_zero() {
+      return false;
+    }
+
+    let token = self.alloc_token();
+    if !self.ensure_driver().acquire_proxy_sync(
+      token,
+      spec.native,
+      spec.from_visible.clone(),
+      spec.thumb_opacity,
+      u8::MAX,
+      spec.border_color.clone(),
+      spec.top_most,
+      false,
+    ) {
+      return false;
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let appearance = Arc::new(Mutex::new(ProxyAppearance {
+      thumb_opacity: spec.thumb_opacity,
+      restore_opacity: None,
+      border_color: spec.border_color.clone(),
+      appearance_overridden: false,
+    }));
+    let shared_for_running = ProxySharedState {
+      current_visible: Arc::new(Mutex::new(spec.from_visible.clone())),
+      appearance,
+      is_proxy_move: false,
+      proxy_active: Arc::new(AtomicBool::new(false)),
+      proxy_released: Arc::new(AtomicBool::new(false)),
+      cancelled: Arc::clone(&cancelled),
+      done: Arc::clone(&done),
+    };
+
+    self.ensure_driver().push_entry(
+      token,
+      DriverEntry::ProxyExit(ProxyExitDriverEntry {
+        from_visible: spec.from_visible,
+        to_visible: spec.to_visible,
+        started_at: now,
+        duration: spec.duration,
+        easing: spec.easing,
+        thumb_opacity: spec.thumb_opacity,
+        border_color: spec.border_color,
+        cancelled: Arc::clone(&cancelled),
+        done: Arc::clone(&done),
+      }),
+    );
+
+    self.running.insert(
+      (window_id, AnimationKind::Move),
+      RunningAnimation {
+        token,
+        steps: None,
+        proxy: Some(shared_for_running),
+        done,
+        cancelled,
+        target: None,
         starts_at: now,
-        settles_at: now + total_duration + SETTLE_TIME,
+        settles_at: now + spec.duration + SETTLE_TIME,
       },
     );
 
@@ -901,52 +1198,64 @@ impl WindowAnimations {
     Some(lock(&proxy.current_visible).clone())
   }
 
-  /// Returns whether `window_id` is currently hidden behind an active DWM
-  /// thumbnail proxy overlay.
+  /// Returns whether `window_id` has an active or delayed DWM proxy move
+  /// animation whose overlay has not yet been released.
   #[cfg(target_os = "windows")]
   #[must_use]
-  pub fn is_proxy_active(&self, window_id: WindowId) -> bool {
+  pub fn has_proxy_move(&self, window_id: WindowId) -> bool {
     self
       .running
       .get(&(window_id, AnimationKind::Move))
-      .and_then(|animation| animation.proxy.as_ref())
-      .is_some_and(|proxy| proxy.proxy_active.load(Ordering::Acquire))
+      .is_some_and(|animation| {
+        !animation.is_finished()
+          && animation.proxy.as_ref().is_some_and(|proxy| {
+            proxy.is_proxy_move
+              && !proxy.proxy_released.load(Ordering::Acquire)
+          })
+      })
   }
 
   /// Updates the live thumbnail opacity and deferred restore opacity of
-  /// an active DWM proxy without unhiding the real window mid-flight.
+  /// an active or delayed DWM proxy move without unhiding the real window
+  /// mid-flight.
   ///
-  /// Returns `true` if a proxy was active and absorbed the update.
+  /// Returns `true` if a proxy move absorbed the update.
   #[cfg(target_os = "windows")]
   pub fn update_proxy_opacity(
     &self,
     window_id: WindowId,
     target_opacity: Option<u8>,
   ) -> bool {
-    let Some(proxy) = self
-      .running
-      .get(&(window_id, AnimationKind::Move))
-      .and_then(|animation| animation.proxy.as_ref())
+    let Some(animation) =
+      self.running.get(&(window_id, AnimationKind::Move))
     else {
       return false;
     };
-
-    if !proxy.proxy_active.load(Ordering::Acquire) {
+    if animation.is_finished() {
+      return false;
+    }
+    let Some(proxy) = animation.proxy.as_ref() else {
+      return false;
+    };
+    if !proxy.is_proxy_move || proxy.proxy_released.load(Ordering::Acquire)
+    {
       return false;
     }
 
     let mut guard = lock(&proxy.appearance);
     guard.thumb_opacity = target_opacity.unwrap_or(u8::MAX);
     guard.restore_opacity = target_opacity;
+    guard.appearance_overridden = true;
     drop(guard);
-    proxy.proxy_active.load(Ordering::Acquire)
+    !animation.is_finished()
+      && !proxy.proxy_released.load(Ordering::Acquire)
   }
 
   /// Updates the live thumbnail opacity, deferred restore opacity, and
-  /// hardware DWM border color of an active DWM proxy without unhiding
-  /// the real window mid-flight.
+  /// hardware DWM border color of an active or delayed DWM proxy move
+  /// without unhiding the real window mid-flight.
   ///
-  /// Returns `true` if a proxy was active and absorbed the update.
+  /// Returns `true` if a proxy move absorbed the update.
   #[cfg(target_os = "windows")]
   pub fn update_proxy_appearance(
     &self,
@@ -954,15 +1263,19 @@ impl WindowAnimations {
     target_opacity: Option<u8>,
     border_color: Option<Color>,
   ) -> bool {
-    let Some(proxy) = self
-      .running
-      .get(&(window_id, AnimationKind::Move))
-      .and_then(|animation| animation.proxy.as_ref())
+    let Some(animation) =
+      self.running.get(&(window_id, AnimationKind::Move))
     else {
       return false;
     };
-
-    if !proxy.proxy_active.load(Ordering::Acquire) {
+    if animation.is_finished() {
+      return false;
+    }
+    let Some(proxy) = animation.proxy.as_ref() else {
+      return false;
+    };
+    if !proxy.is_proxy_move || proxy.proxy_released.load(Ordering::Acquire)
+    {
       return false;
     }
 
@@ -970,8 +1283,10 @@ impl WindowAnimations {
     guard.thumb_opacity = target_opacity.unwrap_or(u8::MAX);
     guard.restore_opacity = target_opacity;
     guard.border_color = border_color;
+    guard.appearance_overridden = true;
     drop(guard);
-    proxy.proxy_active.load(Ordering::Acquire)
+    !animation.is_finished()
+      && !proxy.proxy_released.load(Ordering::Acquire)
   }
 
   /// Whether the window has an animation of the given kind that is still

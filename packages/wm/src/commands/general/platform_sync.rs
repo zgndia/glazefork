@@ -28,7 +28,7 @@ use crate::animations::{
   initial_placement_animation_steps, move_animation_steps,
   settle_placement_steps, slide_start_frame,
   transparency_transition_animation, AnimationKind, FocusAnimation,
-  ProxyMoveSpec, SlideSide,
+  ProxyExitSpec, ProxyMoveSpec, SlideSide,
 };
 use crate::{
   animations::{WindowAnimations, WorkspaceSlide},
@@ -91,7 +91,23 @@ pub fn platform_sync(
   }
 
   if defer_focus_until_shown {
-    sync_focus(&focused_container, state)?;
+    let is_waiting_for_slide =
+      focused_container.as_window_container().is_ok_and(|window| {
+        state
+          .animations
+          .is_waiting(window.native().id(), AnimationKind::Move)
+      });
+
+    if is_waiting_for_slide {
+      // Emit FocusChanged immediately so bars (e.g. Zebar) update the
+      // active workspace right away; animation `on_start` focuses the OS
+      // window the moment it uncloaks for Phase 2.
+      state.emit_event(WmEvent::FocusChanged {
+        focused_container: focused_container.to_dto()?,
+      });
+    } else {
+      sync_focus(&focused_container, state)?;
+    }
   }
 
   #[cfg(target_os = "windows")]
@@ -403,6 +419,7 @@ fn animate_accordion_focus(
       false,
       Duration::ZERO,
       false,
+      false,
     ),
   );
 
@@ -590,6 +607,8 @@ fn redraw_containers(
 
   // Get monitors by their optimal hide corner.
   let monitors_by_hide_corner = state.monitors_by_hide_corner();
+  let prev_focused_id =
+    state.prev_effects_window.as_ref().map(CommonGetters::id);
 
   for window in windows_to_update.iter().rev() {
     let workspace =
@@ -623,14 +642,21 @@ fn redraw_containers(
       DisplayState::Showing | DisplayState::Shown
     );
 
-    // Only windows that were hidden until this switch slide in.
+    // Only windows that were hidden until this switch slide in, and only
+    // windows that were shown until this switch slide out.
     let slide_in = workspace_slide.filter(|slide| {
       slide.workspace_id == workspace.id()
         && window.display_state() == DisplayState::Showing
     });
+    let slide_out = workspace_slide.filter(|slide| {
+      slide.from_workspace_id == workspace.id()
+        && window.display_state() == DisplayState::Hiding
+    });
 
     let move_hint = if let Some(slide) = slide_in {
       MoveHint::SlideIn(slide)
+    } else if let Some(slide) = slide_out {
+      MoveHint::SlideOut(slide)
     } else if instant_accordion.is_some_and(|accordion_id| {
       window
         .ancestors()
@@ -641,7 +667,11 @@ fn redraw_containers(
       MoveHint::Default
     };
 
-    let is_focused = window.id() == focused_container.id();
+    let is_focused = if slide_out.is_some() {
+      prev_focused_id == Some(window.id())
+    } else {
+      window.id() == focused_container.id()
+    };
 
     if let Err(err) = reposition_window(
       window,
@@ -745,6 +775,62 @@ fn reposition_window(
   #[cfg(target_os = "windows")]
   if !is_moving_to_rect {
     animations.cancel(window.native().id(), AnimationKind::Move);
+  }
+
+  // Phase 1 of workspace switch: animate the outgoing window via a
+  // GPU-composited fade/slide proxy overlay, then cloak the real window
+  // immediately so the desktop never waits on the app's UI thread.
+  #[cfg(target_os = "windows")]
+  if let MoveHint::SlideOut(slide) = move_hint {
+    if !is_visible
+      && config.value.general.hide_method == HideMethod::Cloak
+      && config.value.animations.workspace_switch.enabled
+      && matches!(
+        window.state(),
+        WindowState::Tiling | WindowState::Floating(_)
+      )
+    {
+      let (out_duration, _) = slide.split_durations(
+        config.value.animations.workspace_switch.duration_ms,
+      );
+      if !out_duration.is_zero() {
+        let from_visible = window.native().frame().ok();
+        let workspace_rect = window
+          .workspace()
+          .and_then(|ws| ws.max_workspace_rect().ok());
+        if let (Some(from_visible), Some(workspace_rect)) =
+          (from_visible, workspace_rect)
+        {
+          let to_visible = slide_start_frame(
+            &from_visible,
+            slide.outgoing_side(),
+            workspace_rect.width(),
+            workspace_rect.height(),
+          );
+          let native_clone = window.native().clone();
+          let thumb_opacity = native_clone
+            .layered_alpha_state()
+            .flatten()
+            .unwrap_or(u8::MAX);
+
+          animations.start_proxy_exit(
+            native_clone.id(),
+            ProxyExitSpec {
+              native: native_clone,
+              from_visible,
+              to_visible,
+              duration: out_duration,
+              easing: AnimationEasing::EaseInQuad,
+              top_most: matches!(z_order, WindowZOrder::TopMost),
+              thumb_opacity,
+              border_color: None,
+            },
+          );
+        }
+      }
+      window.native().set_cloaked(true)?;
+      return Ok(());
+    }
   }
 
   // For `HideMethod::PlaceInCorner`, we need to reposition hidden windows
@@ -909,18 +995,19 @@ fn reposition_window(
               config,
             );
 
-            // For visible animations with no start delay, use a 165Hz
-            // GPU-composited DWM thumbnail proxy so Electron/Chromium
-            // UI-thread stalls can't hitch frame pacing. Position-only
-            // slides of Acrylic windows keep direct `SWP_NOSIZE` moves
-            // because `DwmRegisterThumbnail` bypasses Acrylic blur.
+            // For visible animations, use a 165Hz GPU-composited DWM
+            // thumbnail proxy so Electron/Chromium UI-thread stalls can't
+            // hitch frame pacing. Delayed incoming workspace slides defer
+            // proxy acquisition to the driver thread at `t = delay`.
+            // Position-only slides of Acrylic windows keep direct
+            // `SWP_NOSIZE` moves because `DwmRegisterThumbnail` bypasses
+            // Acrylic blur.
             let mut started_proxy = false;
             if let Some(ref start) = move_start {
               let has_acrylic_backdrop =
                 window.native().has_acrylic_backdrop();
               if should_use_proxy_move(
                 is_visible,
-                start.delay,
                 start.animate_size,
                 has_acrylic_backdrop,
               ) {
@@ -948,6 +1035,9 @@ fn reposition_window(
 
                   let border_color =
                     proxy_border_color(window, is_focused, config);
+                  let proxy_stays_cloaked = !start.delay.is_zero()
+                    && config.value.general.hide_method
+                      == HideMethod::Cloak;
 
                   started_proxy = animations.start_proxy_move(
                     native_clone.id(),
@@ -956,6 +1046,7 @@ fn reposition_window(
                       from_visible,
                       to_visible,
                       to_outer: rect.clone(),
+                      delay: start.delay,
                       move_duration,
                       total_duration,
                       easing: start.config.easing,
@@ -963,8 +1054,15 @@ fn reposition_window(
                       thumb_opacity: restore_opacity.unwrap_or(u8::MAX),
                       restore_opacity,
                       border_color,
+                      uncloak_on_start: proxy_stays_cloaked,
+                      focus_on_start: proxy_stays_cloaked && is_focused,
+                      // Incoming windows slide in fully opaque.
+                      fade_in: false,
                     },
                   );
+                  if started_proxy {
+                    stays_cloaked = proxy_stays_cloaked;
+                  }
                 }
               }
             }
@@ -1040,6 +1138,7 @@ fn reposition_window(
                       move_start.animate_size,
                       move_start.delay,
                       stays_cloaked,
+                      stays_cloaked && is_focused,
                     ),
                   );
                 }
@@ -1114,17 +1213,16 @@ const INITIAL_PLACEMENT_SETTLE_DURATION: Duration =
 /// Returns whether a move animation should use a GPU-composited DWM
 /// thumbnail proxy overlay.
 ///
-/// Uses a proxy for all immediate, visible animations except
-/// position-only slides of Acrylic windows (since `DwmRegisterThumbnail`
-/// bypasses Windows 11 Acrylic backdrop blur).
+/// Uses a proxy for all visible animations except position-only slides
+/// of Acrylic windows (since `DwmRegisterThumbnail` bypasses Windows 11
+/// Acrylic backdrop blur).
 #[cfg(target_os = "windows")]
 fn should_use_proxy_move(
   is_visible: bool,
-  delay: Duration,
   animate_size: bool,
   has_acrylic_backdrop: bool,
 ) -> bool {
-  is_visible && delay.is_zero() && (animate_size || !has_acrylic_backdrop)
+  is_visible && (animate_size || !has_acrylic_backdrop)
 }
 
 /// Converts an outer window rect (including invisible shadow borders) to
@@ -1160,6 +1258,10 @@ enum MoveHint<'a> {
 
   /// Slides in as part of a workspace switch (`workspace_switch`).
   SlideIn(&'a WorkspaceSlide),
+
+  /// Slides and fades out via a proxy overlay before the incoming
+  /// workspace slides in (`workspace_switch`).
+  SlideOut(&'a WorkspaceSlide),
 
   /// Smoothly and quickly animates a newly managed window from its OS
   /// spawn frame to its target tile, with a trailing settle guard.
@@ -1212,7 +1314,7 @@ fn move_animation_start(
     && !window.has_pending_dpi_adjustment();
 
   match move_hint {
-    MoveHint::Instant => return None,
+    MoveHint::Instant | MoveHint::SlideOut(_) => return None,
     MoveHint::SlideIn(workspace_slide) => {
       return is_positionable
         .then(|| slide_in_start(window, target, workspace_slide, config))
@@ -1398,12 +1500,25 @@ fn slide_in_start(
     .and_then(|accordion_slide| accordion_slide.side)
     .unwrap_or_else(|| workspace_slide.side());
 
-  // A window waiting for its turn is kept cloaked, which only works with
-  // `HideMethod::Cloak`. Otherwise it would sit visibly at its start
-  // frame, so the accordion slides in all at once instead.
-  let delay = accordion_slide
-    .filter(|_| *hide_method == HideMethod::Cloak)
-    .map_or(Duration::ZERO, |accordion_slide| accordion_slide.delay);
+  let (out_duration, in_duration) =
+    workspace_slide.split_durations(switch_config.duration_ms);
+
+  // A window waiting for its turn (or for Phase 1 outgoing exit) is kept
+  // cloaked, which only works with `HideMethod::Cloak`. Otherwise it
+  // would sit visibly at its start frame, so it slides in immediately.
+  let accordion_delay =
+    accordion_slide.map_or(Duration::ZERO, |slide| slide.delay);
+  let delay = if *hide_method == HideMethod::Cloak {
+    out_duration + accordion_delay
+  } else {
+    Duration::ZERO
+  };
+
+  let mut slide_config = switch_config.slide();
+  if *hide_method == HideMethod::Cloak {
+    slide_config.duration_ms = u32::try_from(in_duration.as_millis())
+      .unwrap_or(switch_config.duration_ms);
+  }
 
   Some(MoveAnimationStart {
     from: slide_start_frame(
@@ -1413,7 +1528,7 @@ fn slide_in_start(
       workspace_rect.height(),
     ),
     animate_size: false,
-    config: switch_config.slide(),
+    config: slide_config,
     delay,
   })
 }
@@ -2169,9 +2284,10 @@ fn proxy_border_color(
   )
 }
 
-/// If `window` is hidden behind an active DWM proxy overlay, updates the
-/// proxy's live opacity, border color, and deferred restore alpha instead
-/// of mutating the real window's `LWA_ALPHA = 0`.
+/// If `window` has an active or delayed DWM proxy move overlay, updates
+/// the proxy's live opacity, border color, and deferred restore alpha
+/// instead of mutating the real window's `LWA_ALPHA = 0` or spawning a
+/// competing focus animation.
 #[cfg(target_os = "windows")]
 fn sync_proxy_transparency(
   window: &WindowContainer,
@@ -2180,7 +2296,7 @@ fn sync_proxy_transparency(
   config: &UserConfig,
 ) -> bool {
   let window_id = window.native().id();
-  if !animations.is_proxy_active(window_id) {
+  if !animations.has_proxy_move(window_id) {
     return false;
   }
 
@@ -2220,7 +2336,7 @@ fn apply_transparency_effect(
   animations: &WindowAnimations,
 ) {
   let window_id = window.native().id();
-  if animations.is_proxy_active(window_id) {
+  if animations.has_proxy_move(window_id) {
     let target_alpha = desired_transparency_alpha(window, effect_config);
     if animations.update_proxy_opacity(window_id, target_alpha) {
       window.set_has_applied_transparency(target_alpha.is_some());
@@ -2829,16 +2945,10 @@ mod tests {
 
   #[test]
   fn uses_proxy_move_except_for_acrylic_position_only_slides() {
-    assert!(should_use_proxy_move(true, Duration::ZERO, true, false));
-    assert!(should_use_proxy_move(true, Duration::ZERO, true, true));
-    assert!(should_use_proxy_move(true, Duration::ZERO, false, false));
-    assert!(!should_use_proxy_move(true, Duration::ZERO, false, true));
-    assert!(!should_use_proxy_move(
-      true,
-      Duration::from_millis(80),
-      true,
-      false
-    ));
-    assert!(!should_use_proxy_move(false, Duration::ZERO, true, false));
+    assert!(should_use_proxy_move(true, true, false));
+    assert!(should_use_proxy_move(true, true, true));
+    assert!(should_use_proxy_move(true, false, false));
+    assert!(!should_use_proxy_move(true, false, true));
+    assert!(!should_use_proxy_move(false, true, false));
   }
 }
