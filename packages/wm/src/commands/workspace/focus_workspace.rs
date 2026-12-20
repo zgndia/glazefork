@@ -7,7 +7,7 @@ use crate::{
   animations::WorkspaceSlide,
   commands::{
     container::set_focused_descendant,
-    general::workspace_has_active_fullscreen,
+    general::{workspace_has_active_fullscreen, workspace_has_fullscreen},
     workspace::deactivate_workspace,
   },
   models::WorkspaceTarget,
@@ -71,16 +71,23 @@ pub fn focus_workspace(
 
     // Animate the outgoing workspace out first, then slide in the newly
     // displayed workspace from the side of the switch. Skip all slide
-    // animations when leaving a workspace with a fullscreen or borderless
-    // fullscreen window.
+    // animations when leaving or entering a workspace with a fullscreen or
+    // borderless fullscreen window, or when switching to an empty
+    // workspace.
     let is_switching_workspace =
       displayed_workspace.id() != target_workspace.id();
     let has_outgoing_fullscreen = is_switching_workspace
       && workspace_has_active_fullscreen(&displayed_workspace);
+    let has_incoming_fullscreen = is_switching_workspace
+      && workspace_has_fullscreen(&target_workspace);
 
     if has_outgoing_fullscreen {
       state.pending_workspace_slide = None;
       state.pending_sync.queue_leaving_fullscreen();
+    } else if !target_workspace.has_children() || has_incoming_fullscreen {
+      // Switching to an empty workspace or a fullscreen workspace skips
+      // the transition (empty -> populated still animates).
+      state.pending_workspace_slide = None;
     } else {
       let has_outgoing_windows = displayed_workspace
         .descendants()
@@ -271,6 +278,124 @@ mod tests {
     .expect("focus workspace 2");
 
     assert!(state.pending_workspace_slide.is_some());
+    assert!(!state.pending_sync.is_leaving_fullscreen());
+  }
+
+  /// Builds a state where workspace "1" (displayed, focused) and "2"
+  /// are on one monitor; returns the state, config and focus target of
+  /// "1".
+  fn two_workspaces(
+    ws1_has_window: bool,
+    ws2_has_window: bool,
+  ) -> (WmState, UserConfig, crate::models::Container) {
+    let (state, config) = test_state_and_config();
+
+    let mk = |name: &str, has_window: bool| {
+      let tiles = if has_window {
+        let tile = TilingWindow::mock().call();
+        tile.set_display_state(DisplayState::Shown);
+        vec![tile.into()]
+      } else {
+        vec![]
+      };
+      Workspace::mock()
+        .name(name.to_string())
+        .tiling_containers(tiles)
+        .call()
+    };
+    let ws1 = mk("1", ws1_has_window);
+    let ws2 = mk("2", ws2_has_window);
+
+    let monitor = Monitor::mock()
+      .workspaces(vec![ws1.clone(), ws2.clone()])
+      .call();
+    attach_container(
+      &monitor.into(),
+      &state.root_container.clone().into(),
+      None,
+    )
+    .expect("attach monitor");
+    set_focused_descendant(&ws2.into(), None);
+    let focus: crate::models::Container = ws1
+      .descendant_focus_order()
+      .next()
+      .unwrap_or_else(|| ws1.clone().into());
+    set_focused_descendant(&focus, None);
+    (state, config, focus)
+  }
+
+  #[test]
+  fn skips_workspace_slide_when_switching_to_empty_workspace() {
+    let (mut state, config, _) = two_workspaces(true, false);
+
+    focus_workspace(
+      WorkspaceTarget::Name("2".to_string()),
+      &mut state,
+      &config,
+    )
+    .expect("focus workspace 2");
+
+    assert!(state.pending_workspace_slide.is_none());
+  }
+
+  #[test]
+  fn queues_workspace_slide_when_switching_from_empty_workspace() {
+    let (mut state, config, _) = two_workspaces(false, true);
+
+    focus_workspace(
+      WorkspaceTarget::Name("2".to_string()),
+      &mut state,
+      &config,
+    )
+    .expect("focus workspace 2");
+
+    assert!(state.pending_workspace_slide.is_some());
+  }
+
+  #[test]
+  fn skips_workspace_slide_when_switching_to_fullscreen_workspace() {
+    let (mut state, config) = test_state_and_config();
+
+    let tile = TilingWindow::mock().call();
+    tile.set_display_state(DisplayState::Shown);
+    let ws1 = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![tile.clone().into()])
+      .call();
+
+    let ws2_bg = TilingWindow::mock().call();
+    ws2_bg.set_display_state(DisplayState::Hidden);
+    let ws2_fs = TilingWindow::mock().call().to_non_tiling(
+      WindowState::Fullscreen(FullscreenStateConfig::default()),
+      None,
+    );
+    ws2_fs.set_display_state(DisplayState::Hidden);
+    let ws2 = Workspace::mock()
+      .name("2".to_string())
+      .tiling_containers(vec![ws2_bg.into()])
+      .non_tiling_windows(vec![ws2_fs])
+      .call();
+
+    let monitor = Monitor::mock()
+      .workspaces(vec![ws1.clone(), ws2.clone()])
+      .call();
+    attach_container(
+      &monitor.into(),
+      &state.root_container.clone().into(),
+      None,
+    )
+    .expect("attach monitor");
+    set_focused_descendant(&ws2.into(), None);
+    set_focused_descendant(&tile.into(), None);
+
+    focus_workspace(
+      WorkspaceTarget::Name("2".to_string()),
+      &mut state,
+      &config,
+    )
+    .expect("focus workspace 2");
+
+    assert!(state.pending_workspace_slide.is_none());
     assert!(!state.pending_sync.is_leaving_fullscreen());
   }
 }

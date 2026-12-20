@@ -98,9 +98,16 @@ pub fn platform_sync(
   if !state.pending_sync.containers_to_redraw().is_empty()
     || !state.pending_sync.workspaces_to_reorder().is_empty()
   {
-    let effective_workspace_slide = workspace_slide
-      .as_ref()
-      .filter(|_| !is_transitioning_from_fullscreen);
+    let has_incoming_fullscreen =
+      workspace_slide.as_ref().is_some_and(|slide| {
+        state.container_by_id(slide.workspace_id).is_some_and(|c| {
+          c.as_workspace().is_some_and(workspace_has_fullscreen)
+        })
+      });
+    let effective_workspace_slide =
+      workspace_slide.as_ref().filter(|_| {
+        !is_transitioning_from_fullscreen && !has_incoming_fullscreen
+      });
 
     redraw_containers(
       &focused_container,
@@ -2452,6 +2459,20 @@ pub(crate) fn workspace_has_active_fullscreen(
     })
 }
 
+/// Returns whether `workspace` contains any non-minimized explicit or
+/// borderless fullscreen window (including when the workspace is hidden).
+pub(crate) fn workspace_has_fullscreen(
+  workspace: &crate::models::Workspace,
+) -> bool {
+  workspace
+    .descendants()
+    .filter_map(|container| container.as_window_container().ok())
+    .any(|window| {
+      !matches!(window.state(), WindowState::Minimized)
+        && is_fullscreen_or_borderless(&window)
+    })
+}
+
 #[cfg(target_os = "windows")]
 fn desired_transparency_alpha(
   window: &WindowContainer,
@@ -2645,7 +2666,8 @@ mod tests {
     resolve_transparency_action, should_animate_transparency_transition,
     should_send_frame_changed, should_settle_initial_placement,
     should_skip_transparency, should_use_proxy_move, stacked_z_orders,
-    workspace_has_active_fullscreen, TransparencyAction,
+    workspace_has_active_fullscreen, workspace_has_fullscreen,
+    TransparencyAction,
   };
   use crate::{
     models::{TilingWindow, Workspace},
@@ -3360,5 +3382,48 @@ mod tests {
       .non_tiling_windows(vec![showing_fs_max])
       .call();
     assert!(workspace_has_active_fullscreen(&ws_fs_max));
+  }
+
+  #[test]
+  fn detects_fullscreen_windows_in_hidden_workspace() {
+    let hidden_tiling = TilingWindow::mock().call();
+    hidden_tiling.set_display_state(DisplayState::Hidden);
+    let hidden_floating = TilingWindow::mock().call().to_non_tiling(
+      WindowState::Floating(FloatingStateConfig::default()),
+      None,
+    );
+    hidden_floating.set_display_state(DisplayState::Hidden);
+    let hidden_minimized = TilingWindow::mock()
+      .call()
+      .to_non_tiling(WindowState::Minimized, None);
+    hidden_minimized.set_display_state(DisplayState::Hidden);
+
+    let ws_normal = Workspace::mock()
+      .tiling_containers(vec![hidden_tiling.into()])
+      .non_tiling_windows(vec![hidden_floating, hidden_minimized])
+      .call();
+    assert!(!workspace_has_fullscreen(&ws_normal));
+
+    let hidden_fs = TilingWindow::mock().call().to_non_tiling(
+      WindowState::Fullscreen(FullscreenStateConfig::default()),
+      None,
+    );
+    hidden_fs.set_display_state(DisplayState::Hidden);
+    let ws_fs =
+      Workspace::mock().non_tiling_windows(vec![hidden_fs]).call();
+    assert!(workspace_has_fullscreen(&ws_fs));
+
+    let hidden_fs_max = TilingWindow::mock().call().to_non_tiling(
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: true,
+        ..FullscreenStateConfig::default()
+      }),
+      None,
+    );
+    hidden_fs_max.set_display_state(DisplayState::Hidden);
+    let ws_fs_max = Workspace::mock()
+      .non_tiling_windows(vec![hidden_fs_max])
+      .call();
+    assert!(workspace_has_fullscreen(&ws_fs_max));
   }
 }
