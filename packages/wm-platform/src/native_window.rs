@@ -178,6 +178,28 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn shadow_borders(&self) -> crate::Result<RectDelta>;
 
+  /// Whether the window has the raw Win32 `WS_VISIBLE` style bit set
+  /// (ignoring DWM cloaking).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_window_visible(&self) -> bool;
+
+  /// Returns the raw `DWMWA_CLOAKED` reason bitmask (`0` if uncloaked).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn cloaked_reason(&self) -> crate::Result<u32>;
+
+  /// Whether the window is currently the OS foreground window.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_foreground(&self) -> bool;
+
   /// Whether the window has an owner window.
   ///
   /// # Platform-specific
@@ -324,6 +346,21 @@ pub trait NativeWindowWindowsExt {
     opacity_delta: &Delta<OpacityValue>,
   ) -> crate::Result<()>;
 
+  /// Returns the window's layered alpha state if it is safe to hide
+  /// temporarily via `LWA_ALPHA = 0` and restore afterwards.
+  ///
+  /// - `Some(None)`: window does not have `WS_EX_LAYERED` (restore with
+  ///   [`clear_transparency`](Self::clear_transparency)).
+  /// - `Some(Some(alpha))`: window uses `LWA_ALPHA` without color keying
+  ///   (restore with [`set_transparency`](Self::set_transparency)).
+  /// - `None`: window uses `LWA_COLORKEY` or `UpdateLayeredWindow`
+  ///   per-pixel alpha and should not be hidden via `LWA_ALPHA`.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn layered_alpha_state(&self) -> Option<Option<u8>>;
+
   /// Makes the window fully opaque and removes its `WS_EX_LAYERED` style,
   /// then asks it to repaint.
   ///
@@ -356,6 +393,18 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn shadow_borders(&self) -> crate::Result<RectDelta> {
     self.inner.shadow_borders()
+  }
+
+  fn is_window_visible(&self) -> bool {
+    self.inner.is_window_visible()
+  }
+
+  fn cloaked_reason(&self) -> crate::Result<u32> {
+    self.inner.cloaked_reason()
+  }
+
+  fn is_foreground(&self) -> bool {
+    self.inner.is_foreground()
   }
 
   fn has_owner_window(&self) -> bool {
@@ -438,6 +487,10 @@ impl NativeWindowWindowsExt for NativeWindow {
     opacity_delta: &Delta<OpacityValue>,
   ) -> crate::Result<()> {
     self.inner.adjust_transparency(opacity_delta)
+  }
+
+  fn layered_alpha_state(&self) -> Option<Option<u8>> {
+    self.inner.layered_alpha_state()
   }
 
   fn clear_transparency(&self) -> crate::Result<()> {

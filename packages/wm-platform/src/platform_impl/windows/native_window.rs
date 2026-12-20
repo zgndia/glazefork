@@ -368,6 +368,11 @@ impl NativeWindow {
     ))
   }
 
+  /// Implements [`NativeWindowWindowsExt::is_foreground`].
+  pub(crate) fn is_foreground(&self) -> bool {
+    unsafe { GetForegroundWindow() == self.hwnd() }
+  }
+
   /// Implements [`NativeWindowWindowsExt::has_owner_window`].
   pub(crate) fn has_owner_window(&self) -> bool {
     unsafe { GetWindow(self.hwnd(), GW_OWNER) }.0 != 0
@@ -721,6 +726,36 @@ impl NativeWindow {
     self.set_transparency(&OpacityValue::from_alpha(target_alpha))
   }
 
+  /// Implements [`NativeWindowWindowsExt::layered_alpha_state`].
+  pub(crate) fn layered_alpha_state(&self) -> Option<Option<u8>> {
+    if !self.has_window_style_ex(WS_EX_LAYERED) {
+      return Some(None);
+    }
+
+    let mut alpha = u8::MAX;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+
+    let ok = unsafe {
+      GetLayeredWindowAttributes(
+        self.hwnd(),
+        None,
+        Some(&raw mut alpha),
+        Some(&raw mut flags),
+      )
+    }
+    .is_ok();
+
+    if ok
+      && !flags.contains(LWA_COLORKEY)
+      && flags.contains(LWA_ALPHA)
+      && alpha > 0
+    {
+      Some(Some(alpha))
+    } else {
+      None
+    }
+  }
+
   /// Implements [`NativeWindowWindowsExt::clear_transparency`].
   pub(crate) fn clear_transparency(&self) -> crate::Result<()> {
     if !self.has_window_style_ex(WS_EX_LAYERED) {
@@ -754,11 +789,13 @@ impl NativeWindow {
     Ok(())
   }
 
-  /// Whether the window is cloaked. For some UWP apps, `WS_VISIBLE` will
-  /// be present even if the window isn't actually visible. The
-  /// `DWMWA_CLOAKED` attribute is used to check whether these apps are
-  /// visible.
-  fn is_cloaked(&self) -> crate::Result<bool> {
+  /// Implements [`NativeWindowWindowsExt::is_window_visible`].
+  pub(crate) fn is_window_visible(&self) -> bool {
+    unsafe { IsWindowVisible(self.hwnd()) }.as_bool()
+  }
+
+  /// Implements [`NativeWindowWindowsExt::cloaked_reason`].
+  pub(crate) fn cloaked_reason(&self) -> crate::Result<u32> {
     let mut cloaked = 0u32;
 
     unsafe {
@@ -771,7 +808,15 @@ impl NativeWindow {
       )
     }?;
 
-    Ok(cloaked != 0)
+    Ok(cloaked)
+  }
+
+  /// Whether the window is cloaked. For some UWP apps, `WS_VISIBLE` will
+  /// be present even if the window isn't actually visible. The
+  /// `DWMWA_CLOAKED` attribute is used to check whether these apps are
+  /// visible.
+  fn is_cloaked(&self) -> crate::Result<bool> {
+    Ok(self.cloaked_reason()? != 0)
   }
 }
 
