@@ -69,14 +69,62 @@ fn color_key(color: &Color) -> (u8, u8, u8, u8) {
   (color.r, color.g, color.b, color.a)
 }
 
+fn format_tacky_suffix(src_hwnd: isize, buf: &mut [u8; 32]) -> &[u8] {
+  const PREFIX: &[u8] = b"| HWND(0x";
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+
+  let mut len = PREFIX.len();
+  buf[..len].copy_from_slice(PREFIX);
+
+  let mut val = src_hwnd.cast_unsigned();
+  let mut digits = [0u8; 16];
+  let mut dlen = 0usize;
+  if val == 0 {
+    digits[0] = b'0';
+    dlen = 1;
+  } else {
+    while val != 0 {
+      digits[dlen] = HEX[val & 0xf];
+      val >>= 4;
+      dlen += 1;
+    }
+  }
+
+  for i in (0..dlen).rev() {
+    buf[len] = digits[i];
+    len += 1;
+  }
+
+  buf[len] = b')';
+  len += 1;
+  &buf[..len]
+}
+
+fn matches_tacky_border_utf16(title: &[u16], suffix: &[u8]) -> bool {
+  if title.len() < suffix.len() {
+    return false;
+  }
+
+  let tail = &title[title.len() - suffix.len()..];
+  tail.iter().zip(suffix.iter()).all(|(&unit, &expected)| {
+    u8::try_from(unit)
+      .is_ok_and(|byte| byte.eq_ignore_ascii_case(&expected))
+  })
+}
+
+#[cfg(test)]
 fn matches_tacky_border_title(title: &str, src_hwnd: isize) -> bool {
-  let suffix = format!("| HWND(0x{:x})", src_hwnd.cast_unsigned());
-  title
-    .get(title.len().saturating_sub(suffix.len())..)
-    .is_some_and(|tail| tail.eq_ignore_ascii_case(&suffix))
+  let mut buf = [0u8; 32];
+  let suffix = format_tacky_suffix(src_hwnd, &mut buf);
+  let bytes = title.as_bytes();
+  bytes
+    .get(bytes.len().saturating_sub(suffix.len())..)
+    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 fn find_tacky_border(src_hwnd: HWND) -> Option<(HWND, u8)> {
+  let mut suffix_buf = [0u8; 32];
+  let suffix = format_tacky_suffix(src_hwnd.0, &mut suffix_buf);
   let mut cur = HWND(0);
   let mut title_buf = [0u16; 512];
 
@@ -94,8 +142,7 @@ fn find_tacky_border(src_hwnd: HWND) -> Option<(HWND, u8)> {
     }
 
     #[allow(clippy::cast_sign_loss)]
-    let title = String::from_utf16_lossy(&title_buf[..len as usize]);
-    if !matches_tacky_border_title(&title, src_hwnd.0) {
+    if !matches_tacky_border_utf16(&title_buf[..len as usize], suffix) {
       continue;
     }
 
@@ -533,7 +580,30 @@ extern "system" fn proxy_wnd_proc(
 
 #[cfg(test)]
 mod tests {
-  use super::matches_tacky_border_title;
+  use super::{
+    format_tacky_suffix, matches_tacky_border_title,
+    matches_tacky_border_utf16,
+  };
+
+  #[test]
+  fn matches_tacky_border_utf16_without_allocation() {
+    let mut buf = [0u8; 32];
+    let suffix = format_tacky_suffix(0x001a_2b3c, &mut buf);
+    assert_eq!(suffix, b"| HWND(0x1a2b3c)");
+
+    let title: Vec<u16> = "tacky-border | Müzik | HWND(0X1A2B3C)"
+      .encode_utf16()
+      .collect();
+    assert!(matches_tacky_border_utf16(&title, suffix));
+
+    let wrong: Vec<u16> = "tacky-border | Müzik | HWND(0x1a2b3d)"
+      .encode_utf16()
+      .collect();
+    assert!(!matches_tacky_border_utf16(&wrong, suffix));
+
+    let zero_suffix = format_tacky_suffix(0, &mut buf);
+    assert_eq!(zero_suffix, b"| HWND(0x0)");
+  }
 
   #[test]
   fn matches_tacky_border_suffix_case_insensitively() {
