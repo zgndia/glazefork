@@ -359,6 +359,12 @@ pub struct WindowBehaviorConfig {
   /// New windows are created in this state whenever possible.
   pub initial_state: InitialWindowState,
 
+  /// Automatically alternate tiling direction based on the focused
+  /// tiling window's dimensions (horizontal when width >= height,
+  /// vertical when height > width) synchronously before inserting new
+  /// windows.
+  pub dwindle: bool,
+
   /// Sets the default options for when a new window is created. This also
   /// changes the defaults for when the state change commands, like
   /// `set_floating`, are used without any flags.

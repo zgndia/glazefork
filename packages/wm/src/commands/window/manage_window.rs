@@ -1,18 +1,25 @@
 use anyhow::Context;
 use tracing::info;
-use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
-use wm_platform::{NativeWindow, RectDelta};
+use wm_common::{
+  try_warn, TilingDirection, TilingLayout, WindowRuleEvent, WindowState,
+  WmEvent,
+};
+use wm_platform::{NativeWindow, Rect, RectDelta};
 
 use crate::{
   commands::{
-    container::{attach_container, set_focused_descendant},
+    container::{
+      attach_container, set_focused_descendant, set_tiling_direction,
+    },
     window::run_window_rules,
   },
   models::{
     Container, Monitor, NativeWindowProperties, NonTilingWindow,
     TilingWindow, WindowContainer,
   },
-  traits::{CommonGetters, PositionGetters, WindowGetters},
+  traits::{
+    CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
+  },
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -166,14 +173,18 @@ fn create_window(
     .context("No nearest workspace.")?;
 
   let gaps_config = config.value.gaps.clone();
-  let window_state =
-    window_state_to_create(&native_properties, &nearest_monitor, config)?;
+  let window_state = window_state_to_create(
+    &native_window,
+    &native_properties,
+    &nearest_monitor,
+    config,
+  )?;
 
   // Attach the new window as the first child of the target parent (if
   // provided), otherwise, add as a sibling of the focused container.
   let (target_parent, target_index) = match target_parent {
     Some(parent) => (parent, 0),
-    None => insertion_target(&window_state, state)?,
+    None => insertion_target(&window_state, state, config)?,
   };
 
   let target_workspace =
@@ -242,6 +253,11 @@ fn create_window(
     .into(),
   };
 
+  // Flag newly managed windows so first sync glides them quickly from
+  // their OS frame to their target tile with a settle guard instead of
+  // snapping abruptly.
+  window_container.set_has_pending_initial_placement(true);
+
   attach_container(
     &window_container.clone().into(),
     &target_parent,
@@ -263,12 +279,37 @@ fn create_window(
 ///
 /// Note that maximized windows are initialized as tiling.
 fn window_state_to_create(
+  // LINT: `native_window` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  native_window: &NativeWindow,
   native_properties: &NativeWindowProperties,
   nearest_monitor: &Monitor,
   config: &UserConfig,
 ) -> anyhow::Result<WindowState> {
   if native_properties.is_minimized {
     return Ok(WindowState::Minimized);
+  }
+
+  #[cfg(target_os = "windows")]
+  if !native_properties.is_maximized
+    && nearest_monitor.to_rect().is_ok_and(|monitor_rect| {
+      crate::commands::general::is_native_borderless_fullscreen(
+        native_window,
+        &monitor_rect,
+      )
+    })
+  {
+    return Ok(WindowState::Fullscreen(
+      wm_common::FullscreenStateConfig {
+        maximized: false,
+        ..config
+          .value
+          .window_behavior
+          .state_defaults
+          .fullscreen
+          .clone()
+      },
+    ));
   }
 
   let nearest_workspace = nearest_monitor
@@ -308,6 +349,16 @@ fn window_state_to_create(
   Ok(WindowState::default_from_config(&config.value))
 }
 
+/// Returns the dwindle split direction for a container rect: horizontal
+/// (split right) when wide or square, vertical (split down) when tall.
+fn dwindle_direction_for_rect(rect: &Rect) -> TilingDirection {
+  if rect.width() >= rect.height() {
+    TilingDirection::Horizontal
+  } else {
+    TilingDirection::Vertical
+  }
+}
+
 /// Gets where to insert a new window in the container tree.
 ///
 /// Rules:
@@ -318,10 +369,15 @@ fn window_state_to_create(
 ///      tiling window found.
 ///   3. If no tiling windows exist, append to the workspace.
 ///
+/// When `window_behavior.dwindle` is enabled and the sibling lives in a
+/// `Tiles` container, the tiling direction is updated synchronously before
+/// returning so rapid launches always alternate right -> down.
+///
 /// Returns tuple of (parent container, insertion index).
 fn insertion_target(
   window_state: &WindowState,
-  state: &WmState,
+  state: &mut WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<(Container, usize)> {
   let focused_container =
     state.focused_container().context("No focused container.")?;
@@ -340,6 +396,22 @@ fn insertion_target(
     };
 
     if let Some(sibling) = sibling {
+      if config.value.window_behavior.dwindle {
+        if let Some(parent) = sibling.direction_container() {
+          if parent.tiling_layout() == TilingLayout::Tiles {
+            let desired = dwindle_direction_for_rect(&sibling.to_rect()?);
+            if parent.tiling_direction() != desired {
+              set_tiling_direction(
+                sibling.clone(),
+                state,
+                config,
+                &desired,
+              )?;
+            }
+          }
+        }
+      }
+
       return Ok((
         sibling.parent().context("No parent.")?,
         sibling.index() + 1,
@@ -352,4 +424,155 @@ fn insertion_target(
     focused_workspace.clone().into(),
     focused_workspace.child_count(),
   ))
+}
+
+#[cfg(test)]
+mod tests {
+  use tokio::sync::mpsc;
+  use wm_common::{TilingDirection, TilingLayout, WindowState};
+  use wm_platform::{Dispatcher, Rect};
+
+  use super::{dwindle_direction_for_rect, insertion_target};
+  use crate::{
+    commands::container::{attach_container, set_focused_descendant},
+    models::{Monitor, TilingWindow, Workspace},
+    traits::{CommonGetters, TilingDirectionGetters},
+    user_config::UserConfig,
+    wm_state::WmState,
+  };
+
+  fn test_config(dwindle: bool) -> UserConfig {
+    let temp = std::env::temp_dir().join(format!(
+      "glazewm-test-dwindle-{}.yaml",
+      uuid::Uuid::new_v4()
+    ));
+    let mut config = UserConfig::new(Some(temp.clone())).expect("config");
+    let _ = std::fs::remove_file(temp);
+    config.value.window_behavior.dwindle = dwindle;
+    config
+  }
+
+  fn mock_state_with_workspace(
+  ) -> (WmState, Monitor, Workspace, TilingWindow) {
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+
+    let first = TilingWindow::mock().call();
+    let workspace = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![first.clone().into()])
+      .call();
+    let monitor =
+      Monitor::mock().workspaces(vec![workspace.clone()]).call();
+    state
+      .root_container
+      .borrow_children_mut()
+      .push_back(monitor.clone().into());
+    *monitor.borrow_parent_mut() =
+      Some(state.root_container.clone().into());
+    state
+      .root_container
+      .borrow_child_focus_order_mut()
+      .push_back(monitor.id());
+    set_focused_descendant(&first.clone().into(), None);
+
+    (state, monitor, workspace, first)
+  }
+
+  #[test]
+  fn dwindle_direction_picks_horizontal_when_wide_and_vertical_when_tall()
+  {
+    assert_eq!(
+      dwindle_direction_for_rect(&Rect::from_xy(0, 0, 1892, 1012)),
+      TilingDirection::Horizontal
+    );
+    assert_eq!(
+      dwindle_direction_for_rect(&Rect::from_xy(0, 0, 800, 800)),
+      TilingDirection::Horizontal
+    );
+    assert_eq!(
+      dwindle_direction_for_rect(&Rect::from_xy(0, 0, 940, 1012)),
+      TilingDirection::Vertical
+    );
+  }
+
+  #[test]
+  fn insertion_target_dwindle_alternates_right_then_down_synchronously() {
+    let config = test_config(true);
+    let (mut state, _monitor, workspace, w1) = mock_state_with_workspace();
+
+    let mut windows = vec![w1];
+    for _ in 0..4 {
+      let (parent, index) =
+        insertion_target(&WindowState::Tiling, &mut state, &config)
+          .expect("insertion target");
+      let next = TilingWindow::mock().call();
+      attach_container(&next.clone().into(), &parent, Some(index))
+        .expect("attach");
+      set_focused_descendant(&next.clone().into(), None);
+      windows.push(next);
+    }
+
+    // Expected spiral: H[W1, V[W2, H[W3, V[W4, W5]]]]
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Horizontal);
+    let ws_children = workspace.children();
+    assert_eq!(ws_children.len(), 2);
+    assert_eq!(ws_children[0].id(), windows[0].id());
+
+    let s1 = ws_children[1].as_split().expect("V split");
+    assert_eq!(s1.tiling_direction(), TilingDirection::Vertical);
+    let s1_children = s1.children();
+    assert_eq!(s1_children.len(), 2);
+    assert_eq!(s1_children[0].id(), windows[1].id());
+
+    let s2 = s1_children[1].as_split().expect("H split");
+    assert_eq!(s2.tiling_direction(), TilingDirection::Horizontal);
+    let s2_children = s2.children();
+    assert_eq!(s2_children.len(), 2);
+    assert_eq!(s2_children[0].id(), windows[2].id());
+
+    let s3 = s2_children[1].as_split().expect("V split");
+    assert_eq!(s3.tiling_direction(), TilingDirection::Vertical);
+    let s3_children = s3.children();
+    assert_eq!(s3_children.len(), 2);
+    assert_eq!(s3_children[0].id(), windows[3].id());
+    assert_eq!(s3_children[1].id(), windows[4].id());
+  }
+
+  #[test]
+  fn insertion_target_keeps_flat_layout_when_dwindle_off_or_accordion() {
+    let flat_config = test_config(false);
+    let (mut state, _monitor, workspace, _w1) =
+      mock_state_with_workspace();
+    for _ in 0..2 {
+      let (parent, index) =
+        insertion_target(&WindowState::Tiling, &mut state, &flat_config)
+          .expect("insertion target");
+      let next = TilingWindow::mock().call();
+      attach_container(&next.clone().into(), &parent, Some(index))
+        .expect("attach");
+      set_focused_descendant(&next.clone().into(), None);
+    }
+    assert_eq!(workspace.children().len(), 3);
+    assert!(workspace.children().iter().all(|c| !c.is_split()));
+
+    let dwindle_config = test_config(true);
+    let (mut acc_state, _m, acc_ws, _w1) = mock_state_with_workspace();
+    acc_ws.set_tiling_layout(TilingLayout::Accordion);
+    for _ in 0..2 {
+      let (parent, index) = insertion_target(
+        &WindowState::Tiling,
+        &mut acc_state,
+        &dwindle_config,
+      )
+      .expect("insertion target");
+      let next = TilingWindow::mock().call();
+      attach_container(&next.clone().into(), &parent, Some(index))
+        .expect("attach");
+      set_focused_descendant(&next.clone().into(), None);
+    }
+    assert_eq!(acc_ws.children().len(), 3);
+    assert!(acc_ws.children().iter().all(|c| !c.is_split()));
+  }
 }
