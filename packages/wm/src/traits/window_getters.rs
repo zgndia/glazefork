@@ -6,7 +6,7 @@ use wm_platform::{LengthValue, NativeWindow, Rect, RectDelta};
 
 use crate::{
   models::{NativeWindowProperties, Workspace},
-  traits::CommonGetters,
+  traits::{CommonGetters, PositionGetters},
   user_config::UserConfig,
 };
 
@@ -103,6 +103,20 @@ pub trait WindowGetters: CommonGetters {
     &self,
     workspace: &Workspace,
   ) -> anyhow::Result<bool> {
+    #[cfg(target_os = "windows")]
+    if self
+      .monitor()
+      .and_then(|m| m.to_rect().ok())
+      .is_some_and(|mr| {
+        crate::commands::general::is_native_borderless_fullscreen(
+          &self.native(),
+          &mr,
+        )
+      })
+    {
+      return Ok(true);
+    }
+
     let workspace_rect = workspace.max_workspace_rect()?;
     let frame = self
       .native_properties()
@@ -136,6 +150,27 @@ pub trait WindowGetters: CommonGetters {
     &self,
     has_pending_dpi_adjustment: bool,
   );
+
+  // LINT: `has_pending_initial_placement` is only used on Windows.
+  #[allow(unused)]
+  fn has_pending_initial_placement(&self) -> bool;
+
+  fn set_has_pending_initial_placement(
+    &self,
+    has_pending_initial_placement: bool,
+  );
+
+  // LINT: `has_applied_transparency` is only used on Windows.
+  #[allow(unused)]
+  fn has_applied_transparency(&self) -> bool;
+
+  fn set_has_applied_transparency(&self, has_applied_transparency: bool);
+
+  // LINT: `has_marked_fullscreen` is only used on Windows.
+  #[allow(unused)]
+  fn has_marked_fullscreen(&self) -> bool;
+
+  fn set_has_marked_fullscreen(&self, has_marked_fullscreen: bool);
 
   fn floating_placement(&self) -> Rect;
 
@@ -172,7 +207,9 @@ pub trait WindowGetters: CommonGetters {
 ///
 /// Expects that the struct has a wrapping `RefCell` containing a struct
 /// with a `state`, `prev_state`, `native`, `has_pending_dpi_adjustment`,
-/// `border_delta`, `display_state`, and a `done_window_rules` field.
+/// `has_pending_initial_placement`, `has_applied_transparency`,
+/// `has_marked_fullscreen`, `border_delta`, `display_state`, and a
+/// `done_window_rules` field.
 #[macro_export]
 macro_rules! impl_window_getters {
   ($struct_name:ident) => {
@@ -225,6 +262,44 @@ macro_rules! impl_window_getters {
       ) {
         self.0.borrow_mut().has_pending_dpi_adjustment =
           has_pending_dpi_adjustment;
+      }
+
+      // LINT: `has_pending_initial_placement` is only used on Windows.
+      #[allow(unused)]
+      fn has_pending_initial_placement(&self) -> bool {
+        self.0.borrow().has_pending_initial_placement
+      }
+
+      fn set_has_pending_initial_placement(
+        &self,
+        has_pending_initial_placement: bool,
+      ) {
+        self.0.borrow_mut().has_pending_initial_placement =
+          has_pending_initial_placement;
+      }
+
+      // LINT: `has_applied_transparency` is only used on Windows.
+      #[allow(unused)]
+      fn has_applied_transparency(&self) -> bool {
+        self.0.borrow().has_applied_transparency
+      }
+
+      fn set_has_applied_transparency(
+        &self,
+        has_applied_transparency: bool,
+      ) {
+        self.0.borrow_mut().has_applied_transparency =
+          has_applied_transparency;
+      }
+
+      // LINT: `has_marked_fullscreen` is only used on Windows.
+      #[allow(unused)]
+      fn has_marked_fullscreen(&self) -> bool {
+        self.0.borrow().has_marked_fullscreen
+      }
+
+      fn set_has_marked_fullscreen(&self, has_marked_fullscreen: bool) {
+        self.0.borrow_mut().has_marked_fullscreen = has_marked_fullscreen;
       }
 
       fn floating_placement(&self) -> Rect {

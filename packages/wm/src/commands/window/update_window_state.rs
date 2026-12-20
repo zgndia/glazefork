@@ -29,6 +29,15 @@ pub fn update_window_state(
 
   info!("Updating window state: {:?}.", target_state);
 
+  // Re-evaluate window effects immediately when entering or leaving
+  // fullscreen so transparency is cleared/restored even without a focus
+  // change.
+  if matches!(window.state(), WindowState::Fullscreen(_))
+    || matches!(target_state, WindowState::Fullscreen(_))
+  {
+    state.pending_sync.queue_all_effects_update();
+  }
+
   match target_state {
     WindowState::Tiling => set_tiling(&window, state, config),
     _ => set_non_tiling(window, target_state, state),

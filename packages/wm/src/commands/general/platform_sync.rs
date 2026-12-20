@@ -5,8 +5,9 @@ use anyhow::Context;
 use uuid::Uuid;
 #[cfg(target_os = "windows")]
 use wm_common::{
-  AccordionFocusStyle, FocusAnimationEffect, MoveAnimationConfig,
-  TilingDirection, WindowEffectConfig, WindowFocusAnimationConfig,
+  AccordionFocusStyle, AnimationEasing, FocusAnimationEffect,
+  MoveAnimationConfig, TilingDirection, WindowEffectConfig,
+  WindowFocusAnimationConfig,
 };
 use wm_common::{
   CursorJumpTrigger, DisplayState, HideCorner, HideMethod, TilingLayout,
@@ -15,13 +16,19 @@ use wm_common::{
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "windows")]
-use wm_platform::{CornerStyle, OpacityValue};
+use wm_platform::{
+  has_tacky_borders, Color, CornerStyle, NativeWindow, RectDelta,
+  WS_CAPTION,
+};
 use wm_platform::{Rect, WindowId, WindowZOrder};
 
 #[cfg(target_os = "windows")]
 use crate::animations::{
-  focus_animation, move_animation_steps, slide_start_frame, AnimationKind,
-  FocusAnimation, SlideSide,
+  focus_animation, has_transparency_focus_delta,
+  initial_placement_animation_steps, move_animation_steps,
+  settle_placement_steps, slide_start_frame,
+  transparency_transition_animation, AnimationKind, FocusAnimation,
+  ProxyMoveSpec, SlideSide,
 };
 use crate::{
   animations::{WindowAnimations, WorkspaceSlide},
@@ -42,7 +49,15 @@ pub fn platform_sync(
   let focused_container =
     state.focused_container().context("No focused container.")?;
 
-  if state.pending_sync.needs_focus_update() {
+  let defer_focus_until_shown = state.pending_sync.needs_focus_update()
+    && focused_container.as_window_container().is_ok_and(|window| {
+      matches!(
+        window.display_state(),
+        DisplayState::Hidden | DisplayState::Hiding
+      )
+    });
+
+  if state.pending_sync.needs_focus_update() && !defer_focus_until_shown {
     sync_focus(&focused_container, state)?;
   }
 
@@ -75,6 +90,41 @@ pub fn platform_sync(
     )?;
   }
 
+  if defer_focus_until_shown {
+    sync_focus(&focused_container, state)?;
+  }
+
+  #[cfg(target_os = "windows")]
+  if state.pending_sync.needs_focus_update()
+    || workspace_slide.is_some()
+    || !state.pending_sync.containers_to_redraw().is_empty()
+  {
+    if let Ok(window) = focused_container.as_window_container() {
+      if matches!(
+        window.display_state(),
+        DisplayState::Shown | DisplayState::Showing
+      ) {
+        let monitor_rect = window.monitor().and_then(|m| m.to_rect().ok());
+        let is_explicit_fs = matches!(
+          window.state(),
+          WindowState::Fullscreen(ref s) if !s.maximized
+        );
+        let is_borderless = monitor_rect.as_ref().is_some_and(|mr| {
+          is_native_borderless_fullscreen(&window.native(), mr)
+        });
+
+        if is_explicit_fs || is_borderless {
+          confirm_fullscreen_taskbar(
+            window.native().clone(),
+            monitor_rect,
+            is_explicit_fs,
+          );
+          window.set_has_marked_fullscreen(true);
+        }
+      }
+    }
+  }
+
   #[cfg(target_os = "windows")]
   if state.pending_sync.needs_focused_effect_update() {
     if let Err(err) =
@@ -96,6 +146,8 @@ pub fn platform_sync(
     // Keep reference to the previous window that had focus effects
     // applied.
     let prev_effects_window = state.prev_effects_window.clone();
+    let prev_effects_window_id =
+      prev_effects_window.as_ref().map(CommonGetters::id);
 
     if let Ok(window) = focused_container.as_window_container() {
       let has_focus_changed = prev_effects_window
@@ -124,14 +176,18 @@ pub fn platform_sync(
         prev_effects_window.into_iter().collect()
       }
       .into_iter()
-      .filter(|window| window.id() != focused_container.id());
+      .filter(|window| {
+        window.id() != focused_container.id()
+          && !window.is_detached()
+          && !state.ignored_windows.contains(&window.native())
+      })
+      .collect::<Vec<_>>();
 
     for window in unfocused_windows {
-      apply_window_effects(
+      apply_unfocused_window_effects(
         &window,
-        false,
-        AnimatedEffects::default(),
-        &mut state.animations,
+        prev_effects_window_id == Some(window.id()),
+        state,
         config,
       );
     }
@@ -585,11 +641,14 @@ fn redraw_containers(
       MoveHint::Default
     };
 
+    let is_focused = window.id() == focused_container.id();
+
     if let Err(err) = reposition_window(
       window,
       *hide_corner,
       &z_order,
       is_visible,
+      is_focused,
       move_hint,
       &mut state.animations,
       config,
@@ -597,32 +656,11 @@ fn redraw_containers(
       tracing::warn!("Failed to set window position: {}", err);
     }
 
-    // Whether the window is either transitioning to or from fullscreen.
-    // TODO: This check can be improved since `prev_state` can be
-    // fullscreen without it needing to be marked as not fullscreen.
-    #[cfg(target_os = "windows")]
-    {
-      let is_transitioning_fullscreen =
-        match (window.prev_state(), window.state()) {
-          (Some(_), WindowState::Fullscreen(s)) if !s.maximized => true,
-          (Some(WindowState::Fullscreen(_)), _) => true,
-          _ => false,
-        };
-
-      if is_transitioning_fullscreen {
-        if let Err(err) = window.native().mark_fullscreen(matches!(
-          window.state(),
-          WindowState::Fullscreen(_)
-        )) {
-          tracing::warn!("Failed to mark window as fullscreen: {}", err);
-        }
-      }
-    }
-
     // Skip setting taskbar visibility if the window is hidden (has no
     // effect). Since cloaked windows are normally always visible in the
     // taskbar, we only need to set visibility if `show_all_in_taskbar` is
-    // `false`.
+    // `false`. Run this before `mark_fullscreen` so `AddTab` never wipes
+    // the fullscreen shell mark on workspace switches.
     #[cfg(target_os = "windows")]
     if config.value.general.hide_method == HideMethod::Cloak
       && !config.value.general.show_all_in_taskbar
@@ -634,6 +672,29 @@ fn redraw_containers(
       if let Err(err) = window.native().set_taskbar_visibility(is_visible)
       {
         tracing::warn!("Failed to set taskbar visibility: {}", err);
+      }
+    }
+
+    // Mark active non-maximized fullscreen windows with the shell so the
+    // Windows taskbar stays behind them, and clear the mark when leaving
+    // fullscreen.
+    #[cfg(target_os = "windows")]
+    {
+      let is_non_maximized_fs = matches!(window.state(), WindowState::Fullscreen(s) if !s.maximized);
+
+      if is_non_maximized_fs && is_visible {
+        let mark_result = window.native().mark_fullscreen(true);
+        if let Err(err) = mark_result {
+          tracing::warn!("Failed to mark window as fullscreen: {}", err);
+        } else {
+          window.set_has_marked_fullscreen(true);
+        }
+      } else if !is_non_maximized_fs && window.has_marked_fullscreen() {
+        let mark_result = window.native().mark_fullscreen(false);
+        if let Err(err) = mark_result {
+          tracing::warn!("Failed to unmark window as fullscreen: {}", err);
+        }
+        window.set_has_marked_fullscreen(false);
       }
     }
   }
@@ -649,6 +710,9 @@ fn reposition_window(
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   z_order: &WindowZOrder,
   is_visible: bool,
+  // LINT: `is_focused` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  is_focused: bool,
   // LINT: `move_hint` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   move_hint: MoveHint<'_>,
@@ -672,6 +736,11 @@ fn reposition_window(
       AnimationKind::Move,
       &rect,
     );
+
+  #[cfg(target_os = "windows")]
+  let interrupted_proxy_rect = (!is_moving_to_rect)
+    .then(|| animations.active_proxy_visible_rect(window.native().id()))
+    .flatten();
 
   #[cfg(target_os = "windows")]
   if !is_moving_to_rect {
@@ -760,6 +829,9 @@ fn reposition_window(
         | SWP_NOSENDCHANGING
         | SWP_ASYNCWINDOWPOS;
 
+      let has_maximize_box =
+        window.native().has_window_style(WS_MAXIMIZEBOX);
+
       match &window.state() {
         WindowState::Minimized => {
           if !window.native().is_minimized()? {
@@ -767,9 +839,10 @@ fn reposition_window(
           }
         }
         WindowState::Fullscreen(fullscreen)
-          if fullscreen.maximized
-            && window.native().has_window_style(WS_MAXIMIZEBOX) =>
+          if fullscreen.maximized && has_maximize_box =>
         {
+          window.set_has_pending_initial_placement(false);
+
           if !window.native().is_maximized()? {
             window.native().maximize()?;
           }
@@ -789,57 +862,220 @@ fn reposition_window(
           )?;
         }
         _ => {
-          swp_flags |= SWP_FRAMECHANGED;
+          // Leave borderless fullscreen windows completely untouched so
+          // GlazeWM never moves or resizes them.
+          let is_managed_borderless_fs = !should_restore
+            && matches!(
+              window.state(),
+              WindowState::Fullscreen(ref fs) if !fs.maximized
+            )
+            && window
+              .monitor()
+              .and_then(|m| m.to_rect().ok())
+              .is_some_and(|mr| {
+                is_native_borderless_fullscreen(&window.native(), &mr)
+              });
 
-          // When animated, the window starts from where it currently is
-          // (resized in place to its target size, unless the size is
-          // animated too), and then moves to its target frame.
-          let move_start = move_animation_start(
-            window,
-            &rect,
-            should_restore,
-            move_hint,
-            config,
-          );
+          if is_managed_borderless_fs {
+            window.set_has_pending_initial_placement(false);
+          } else {
+            swp_flags |= SWP_FRAMECHANGED;
 
-          window.native().set_window_pos(
-            z_order,
-            move_start.as_ref().map_or(&rect, |start| &start.from),
-            swp_flags,
-          )?;
+            // Newly managed visible windows animate quickly from their OS
+            // frame to their target tile (with a settle tail) instead of
+            // snapping abruptly after appearing. Hidden initial placements
+            // are positioned immediately.
+            let is_initial_placement =
+              window.has_pending_initial_placement();
+            window.set_has_pending_initial_placement(false);
+            let move_hint = if is_initial_placement {
+              if is_visible {
+                MoveHint::InitialPlacement
+              } else {
+                MoveHint::Instant
+              }
+            } else {
+              move_hint
+            };
 
-          if let Some(move_start) = move_start {
-            let move_config = move_start.config;
-
-            // A window that waits before moving (e.g. a staggered slide)
-            // stays hidden until it starts.
-            stays_cloaked = !move_start.delay.is_zero()
-              && config.value.general.hide_method == HideMethod::Cloak;
-
-            animations.start(
-              window.native().id(),
-              AnimationKind::Move,
-              Duration::from_millis(u64::from(move_config.duration_ms)),
-              move_config.easing,
-              move_animation_steps(
-                window.native().clone(),
-                move_start.from,
-                rect.clone(),
-                move_start.animate_size,
-                move_start.delay,
-                stays_cloaked,
-              ),
+            // When animated, the window starts from where it currently is
+            // and smoothly interpolates position (and size, if it changed)
+            // to its target frame.
+            let move_start = move_animation_start(
+              window,
+              &rect,
+              should_restore,
+              move_hint,
+              config,
             );
-          } else if window.has_pending_dpi_adjustment() {
-            // When there's a mismatch between the DPI of the monitor and
-            // the window, the window might be sized incorrectly after the
-            // first move. If we set the position twice, inconsistencies
-            // after the first move are resolved.
-            window.native().set_window_pos(z_order, &rect, swp_flags)?;
 
-            // The adjustment only applies to this move. Left set, it would
-            // keep later moves of the window from being animated.
-            window.set_has_pending_dpi_adjustment(false);
+            // For visible resizing animations with no start delay, use a
+            // 165Hz GPU-composited DWM thumbnail proxy so the real window
+            // only resizes once behind the scenes and is immune to app
+            // UI-thread stalls. Position-only slides (such as workspace
+            // switches) animate the real window directly via `SWP_NOSIZE`
+            // so native Acrylic/Mica backdrops, active shadows, and
+            // `tacky-borders` remain live from Frame 1.
+            let mut started_proxy = false;
+            if let Some(ref start) = move_start {
+              if should_use_proxy_move(
+                is_visible,
+                start.delay,
+                start.animate_size,
+              ) {
+                let native_clone = window.native().clone();
+                if let Some(restore_opacity) =
+                  native_clone.layered_alpha_state()
+                {
+                  let shadow_borders =
+                    window.native_properties().shadow_borders;
+                  let from_visible =
+                    interrupted_proxy_rect.clone().unwrap_or_else(|| {
+                      outer_to_visible_rect(&start.from, &shadow_borders)
+                    });
+                  let to_visible =
+                    outer_to_visible_rect(&rect, &shadow_borders);
+                  let move_duration = Duration::from_millis(u64::from(
+                    start.config.duration_ms,
+                  ));
+                  let total_duration =
+                    if matches!(move_hint, MoveHint::InitialPlacement) {
+                      move_duration.max(INITIAL_PLACEMENT_SETTLE_DURATION)
+                    } else {
+                      move_duration
+                    };
+
+                  let border_color =
+                    proxy_border_color(window, is_focused, config);
+
+                  started_proxy = animations.start_proxy_move(
+                    native_clone.id(),
+                    ProxyMoveSpec {
+                      native: native_clone,
+                      from_visible,
+                      to_visible,
+                      to_outer: rect.clone(),
+                      move_duration,
+                      total_duration,
+                      easing: start.config.easing,
+                      top_most: matches!(z_order, WindowZOrder::TopMost),
+                      thumb_opacity: restore_opacity.unwrap_or(u8::MAX),
+                      restore_opacity,
+                      border_color,
+                    },
+                  );
+                }
+              }
+            }
+
+            if started_proxy {
+              // Real window is invisible behind the DWM overlay: move and
+              // resize it once directly to its final frame.
+              window.native().set_window_pos(z_order, &rect, swp_flags)?;
+            } else {
+              let initial_swp_flags = if let Some(start) = &move_start {
+                // Avoid wiping client pixels when an animation is
+                // starting, and skip a redundant move/resize when starting
+                // in place.
+                let mut flags = swp_flags & !SWP_NOCOPYBITS;
+                if start.animate_size {
+                  flags |= SWP_NOMOVE | SWP_NOSIZE;
+                }
+                flags
+              } else {
+                swp_flags
+              };
+
+              window.native().set_window_pos(
+                z_order,
+                move_start.as_ref().map_or(&rect, |start| &start.from),
+                initial_swp_flags,
+              )?;
+
+              let has_move_animation = move_start.is_some();
+              if let Some(move_start) = move_start {
+                let move_config = move_start.config;
+
+                // A window that waits before moving (e.g. a staggered
+                // slide) stays hidden until it starts.
+                stays_cloaked = !move_start.delay.is_zero()
+                  && config.value.general.hide_method == HideMethod::Cloak;
+
+                if matches!(move_hint, MoveHint::InitialPlacement) {
+                  let move_duration = Duration::from_millis(u64::from(
+                    move_config.duration_ms,
+                  ));
+                  let total_duration =
+                    move_duration.max(INITIAL_PLACEMENT_SETTLE_DURATION);
+                  let move_fraction = move_duration.as_secs_f32()
+                    / total_duration.as_secs_f32();
+
+                  animations.start(
+                    window.native().id(),
+                    AnimationKind::Move,
+                    total_duration,
+                    AnimationEasing::Linear,
+                    initial_placement_animation_steps(
+                      window.native().clone(),
+                      move_start.from,
+                      &rect,
+                      move_start.animate_size,
+                      move_fraction,
+                      move_config.easing,
+                    ),
+                  );
+                } else {
+                  animations.start(
+                    window.native().id(),
+                    AnimationKind::Move,
+                    Duration::from_millis(u64::from(
+                      move_config.duration_ms,
+                    )),
+                    move_config.easing,
+                    move_animation_steps(
+                      window.native().clone(),
+                      move_start.from,
+                      rect.clone(),
+                      move_start.animate_size,
+                      move_start.delay,
+                      stays_cloaked,
+                    ),
+                  );
+                }
+              } else if window.has_pending_dpi_adjustment() {
+                // When there's a mismatch between the DPI of the monitor
+                // and the window, the window might be sized incorrectly
+                // after the first move. If we set the position twice,
+                // inconsistencies after the first move are resolved.
+                window
+                  .native()
+                  .set_window_pos(z_order, &rect, swp_flags)?;
+
+                // The adjustment only applies to this move. Left set, it
+                // would keep later moves of the window from being
+                // animated.
+                window.set_has_pending_dpi_adjustment(false);
+              }
+
+              if !has_move_animation
+                && should_settle_initial_placement(
+                  is_initial_placement,
+                  is_visible,
+                  &window.state(),
+                )
+              {
+                animations.start(
+                  window.native().id(),
+                  AnimationKind::Move,
+                  INITIAL_PLACEMENT_SETTLE_DURATION,
+                  AnimationEasing::Linear,
+                  settle_placement_steps(
+                    window.native().clone(),
+                    rect.clone(),
+                  ),
+                );
+              }
+            }
           }
         }
       }
@@ -863,6 +1099,55 @@ fn reposition_window(
   Ok(())
 }
 
+/// Maximum duration for animating a newly managed window from its OS
+/// spawn frame to its target tile.
+#[cfg(target_os = "windows")]
+const INITIAL_PLACEMENT_ANIMATION_MAX_MS: u32 = 140;
+
+/// How long to guard a newly managed window at its target frame against
+/// startup self-repositioning.
+#[cfg(target_os = "windows")]
+const INITIAL_PLACEMENT_SETTLE_DURATION: Duration =
+  Duration::from_millis(200);
+
+/// Returns whether a move animation should use a GPU-composited DWM
+/// thumbnail proxy overlay.
+///
+/// Only immediate, visible resizing moves use a proxy so position-only
+/// slides (such as workspace switches) keep real Acrylic/Mica backdrops,
+/// active shadows, and `tacky-borders` live from Frame 1.
+#[cfg(target_os = "windows")]
+fn should_use_proxy_move(
+  is_visible: bool,
+  delay: Duration,
+  animate_size: bool,
+) -> bool {
+  is_visible && delay.is_zero() && animate_size
+}
+
+/// Converts an outer window rect (including invisible shadow borders) to
+/// its visible DWM frame rect.
+#[cfg(target_os = "windows")]
+fn outer_to_visible_rect(
+  outer: &Rect,
+  shadow_borders: &RectDelta,
+) -> Rect {
+  outer.apply_delta(&shadow_borders.inverse(), None)
+}
+
+/// Returns whether a newly managed window should run the in-place startup
+/// settle guard at its target frame.
+#[cfg(target_os = "windows")]
+fn should_settle_initial_placement(
+  is_initial_placement: bool,
+  is_visible: bool,
+  state: &WindowState,
+) -> bool {
+  is_initial_placement
+    && is_visible
+    && matches!(state, WindowState::Tiling | WindowState::Floating(_))
+}
+
 /// How a window being repositioned should move, beyond the default.
 // LINT: Move animations are only used on Windows.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -873,6 +1158,10 @@ enum MoveHint<'a> {
 
   /// Slides in as part of a workspace switch (`workspace_switch`).
   SlideIn(&'a WorkspaceSlide),
+
+  /// Smoothly and quickly animates a newly managed window from its OS
+  /// spawn frame to its target tile, with a trailing settle guard.
+  InitialPlacement,
 
   /// Positioned instantly, without a move animation.
   Instant,
@@ -898,10 +1187,12 @@ struct MoveAnimationStart {
 /// Gets where a window's move animation should start, or `None` if the
 /// move shouldn't be animated.
 ///
-/// Only the position is animated (`window_move`), except when the window
-/// enters or leaves fullscreen (`fullscreen`), where growing and shrinking
-/// is the point of the animation. `move_hint` can make windows of a newly
-/// displayed workspace slide in (`workspace_switch`), or skip animating.
+/// Size changes animate all four edges from the window's current frame so
+/// tiles expand and shrink smoothly (e.g. when a sibling is closed, added,
+/// floated, minimized, or resized). Position-only changes skip per-frame
+/// resizing. Entering or leaving fullscreen uses the `fullscreen` config.
+/// `move_hint` can make windows of a newly displayed workspace slide in
+/// (`workspace_switch`), or skip animating.
 #[cfg(target_os = "windows")]
 fn move_animation_start(
   window: &WindowContainer,
@@ -924,6 +1215,23 @@ fn move_animation_start(
       return is_positionable
         .then(|| slide_in_start(window, target, workspace_slide, config))
         .flatten();
+    }
+    MoveHint::InitialPlacement => {
+      if !is_positionable
+        || !matches!(
+          window.state(),
+          WindowState::Tiling | WindowState::Floating(_)
+        )
+      {
+        return None;
+      }
+
+      let current = window.native().frame_with_shadows().ok()?;
+      return plan_initial_placement_animation(
+        &current,
+        target,
+        &animations_config.window_move,
+      );
     }
     MoveHint::Default => {}
   }
@@ -967,7 +1275,57 @@ fn move_animation_start(
   // Same coordinate space as `target`, which includes shadow borders.
   let current = window.native().frame_with_shadows().ok()?;
 
-  if current == *target {
+  plan_move_animation(
+    &current,
+    target,
+    is_fullscreen || is_leaving_fullscreen,
+    &animations_config.window_move,
+    &animations_config.fullscreen,
+  )
+}
+
+/// Decides whether and how to animate a newly managed window from its OS
+/// spawn frame `current` to its target tile `target`.
+#[cfg(target_os = "windows")]
+fn plan_initial_placement_animation(
+  current: &Rect,
+  target: &Rect,
+  window_move: &MoveAnimationConfig,
+) -> Option<MoveAnimationStart> {
+  if !window_move.enabled
+    || window_move.duration_ms == 0
+    || current == target
+  {
+    return None;
+  }
+
+  let is_size_change = current.width() != target.width()
+    || current.height() != target.height();
+
+  Some(MoveAnimationStart {
+    from: current.clone(),
+    animate_size: is_size_change,
+    config: MoveAnimationConfig {
+      duration_ms: window_move
+        .duration_ms
+        .min(INITIAL_PLACEMENT_ANIMATION_MAX_MS),
+      ..window_move.clone()
+    },
+    delay: Duration::ZERO,
+  })
+}
+
+/// Decides whether and how to animate a default move/resize from `current`
+/// to `target`.
+#[cfg(target_os = "windows")]
+fn plan_move_animation(
+  current: &Rect,
+  target: &Rect,
+  is_fullscreen_transition: bool,
+  window_move: &MoveAnimationConfig,
+  fullscreen: &MoveAnimationConfig,
+) -> Option<MoveAnimationStart> {
+  if current == target {
     return None;
   }
 
@@ -976,32 +1334,23 @@ fn move_animation_start(
 
   // Entering or leaving fullscreen is animated by the `fullscreen` config
   // only, so that it happens instantly when that animation is off.
-  if (is_fullscreen || is_leaving_fullscreen) && is_size_change {
-    return animations_config.fullscreen.enabled.then(|| {
-      MoveAnimationStart {
-        from: current,
-        animate_size: true,
-        config: animations_config.fullscreen.clone(),
-        delay: Duration::ZERO,
-      }
+  if is_fullscreen_transition && is_size_change {
+    return fullscreen.enabled.then(|| MoveAnimationStart {
+      from: current.clone(),
+      animate_size: true,
+      config: fullscreen.clone(),
+      delay: Duration::ZERO,
     });
   }
 
-  if !animations_config.window_move.enabled
-    || current.x() == target.x() && current.y() == target.y()
-  {
+  if !window_move.enabled {
     return None;
   }
 
   Some(MoveAnimationStart {
-    from: Rect::from_xy(
-      current.x(),
-      current.y(),
-      target.width(),
-      target.height(),
-    ),
-    animate_size: false,
-    config: animations_config.window_move.clone(),
+    from: current.clone(),
+    animate_size: is_size_change,
+    config: window_move.clone(),
     delay: Duration::ZERO,
   })
 }
@@ -1224,6 +1573,101 @@ struct AnimatedEffects {
   transparency: bool,
 }
 
+/// Returns whether focus transitions should smoothly fade transparency
+/// between `focused_window` and `other_windows`.
+#[cfg(target_os = "windows")]
+fn should_animate_transparency_transition(
+  display_state: DisplayState,
+  window_state: &WindowState,
+  is_fullscreen_or_borderless: bool,
+  config: &UserConfig,
+) -> bool {
+  let window_focus = &config.value.animations.window_focus;
+
+  window_focus.enabled
+    && window_focus.effects.contains(&FocusAnimationEffect::Fade)
+    && display_state == DisplayState::Shown
+    && !matches!(window_state, WindowState::Minimized)
+    && !is_fullscreen_or_borderless
+    && has_transparency_focus_delta(&config.value.window_effects)
+}
+
+/// Applies unfocused window effects, smoothly fading out transparency when
+/// focus just moved away from this window.
+fn apply_unfocused_window_effects(
+  window: &WindowContainer,
+  // LINT: `was_previously_focused` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  was_previously_focused: bool,
+  state: &mut WmState,
+  config: &UserConfig,
+) {
+  #[cfg(target_os = "windows")]
+  if sync_proxy_transparency(window, false, &mut state.animations, config)
+  {
+    return;
+  }
+
+  #[cfg(target_os = "windows")]
+  if was_previously_focused
+    && should_animate_transparency_transition(
+      window.display_state(),
+      &window.state(),
+      is_fullscreen_or_borderless(window),
+      config,
+    )
+  {
+    let animation = transparency_transition_animation(
+      &window.native(),
+      &config.value.window_effects,
+      false,
+      None,
+    );
+
+    if let Some(animation) = animation {
+      let window_focus = &config.value.animations.window_focus;
+
+      window.set_has_applied_transparency(
+        config
+          .value
+          .window_effects
+          .other_windows
+          .transparency
+          .enabled,
+      );
+
+      apply_window_effects(
+        window,
+        false,
+        AnimatedEffects {
+          border: false,
+          transparency: true,
+        },
+        &mut state.animations,
+        config,
+      );
+
+      state.animations.start(
+        window.native().id(),
+        AnimationKind::Focus,
+        Duration::from_millis(u64::from(window_focus.duration_ms)),
+        window_focus.easing,
+        animation.steps,
+      );
+
+      return;
+    }
+  }
+
+  apply_window_effects(
+    window,
+    false,
+    AnimatedEffects::default(),
+    &mut state.animations,
+    config,
+  );
+}
+
 /// Applies focus effects to the focused window, animating them if focus
 /// has moved to it and a focus animation is configured.
 fn apply_focused_window_effects(
@@ -1235,7 +1679,71 @@ fn apply_focused_window_effects(
   config: &UserConfig,
 ) {
   #[cfg(target_os = "windows")]
+  if sync_proxy_transparency(window, true, &mut state.animations, config) {
+    return;
+  }
+
+  #[cfg(target_os = "windows")]
   if has_focus_changed {
+    let accordion_config = &config.value.animations.accordion_focus;
+    let is_accordion_fade = accordion_config.enabled
+      && accordion_config.style == AccordionFocusStyle::Fade
+      && accordion_switch(window, state.prev_effects_window.as_ref())
+        .is_some();
+
+    if !is_accordion_fade
+      && should_animate_transparency_transition(
+        window.display_state(),
+        &window.state(),
+        is_fullscreen_or_borderless(window),
+        config,
+      )
+    {
+      let animation = transparency_transition_animation(
+        &window.native(),
+        &config.value.window_effects,
+        true,
+        Some(&config.value.animations.window_focus),
+      );
+
+      if let Some(animation) = animation {
+        let window_focus = &config.value.animations.window_focus;
+        let animated_effects = AnimatedEffects {
+          border: animation.animates_border,
+          transparency: animation.animates_transparency,
+        };
+
+        if animation.animates_transparency {
+          window.set_has_applied_transparency(
+            config
+              .value
+              .window_effects
+              .focused_window
+              .transparency
+              .enabled,
+          );
+        }
+
+        apply_window_effects(
+          window,
+          true,
+          animated_effects,
+          &mut state.animations,
+          config,
+        );
+
+        state.animations.start(
+          window.native().id(),
+          AnimationKind::Focus,
+          Duration::from_millis(u64::from(window_focus.duration_ms)),
+          window_focus.easing,
+          animation.steps,
+        );
+
+        return;
+      }
+    }
+
     let animation_config = focus_animation_config(
       window,
       state.prev_effects_window.as_ref(),
@@ -1252,6 +1760,10 @@ fn apply_focused_window_effects(
         border: animation.animates_border,
         transparency: animation.animates_transparency,
       };
+
+      if animation.animates_transparency {
+        window.set_has_applied_transparency(true);
+      }
 
       apply_window_effects(
         window,
@@ -1364,9 +1876,31 @@ fn focus_animation_for(
     return None;
   }
 
+  // Never fade fullscreen or borderless fullscreen windows, since fading
+  // adds `WS_EX_LAYERED` transparency.
+  let filtered_config = if is_fullscreen_or_borderless(window) {
+    let effects = animation_config
+      .effects
+      .iter()
+      .filter(|effect| **effect != FocusAnimationEffect::Fade)
+      .copied()
+      .collect::<Vec<_>>();
+
+    if effects.is_empty() {
+      return None;
+    }
+
+    WindowFocusAnimationConfig {
+      effects,
+      ..animation_config.clone()
+    }
+  } else {
+    animation_config.clone()
+  };
+
   focus_animation(
     &window.native(),
-    animation_config,
+    &filtered_config,
     &config.value.window_effects,
   )
 }
@@ -1427,7 +1961,7 @@ fn apply_window_effects(
     || window_effects.other_windows.transparency.enabled)
     && !animated_effects.transparency
   {
-    apply_transparency_effect(window, effect_config);
+    apply_transparency_effect(window, effect_config, animations);
   }
 }
 
@@ -1479,29 +2013,257 @@ fn apply_corner_effect(
   _ = window.native().set_corner_style(corner_style);
 }
 
+/// Returns whether a window outer frame and style match a borderless
+/// fullscreen window on `monitor_rect` (mirrors the AHK taskbar fix).
+#[cfg(target_os = "windows")]
+pub fn is_borderless_fullscreen_frame(
+  frame: &Rect,
+  monitor_rect: &Rect,
+  has_caption: bool,
+) -> bool {
+  const TOLERANCE_PX: i32 = 5;
+
+  if has_caption || frame.width() < 500 || frame.height() < 400 {
+    return false;
+  }
+
+  (frame.x() - monitor_rect.x()).abs() <= TOLERANCE_PX
+    && (frame.y() - monitor_rect.y()).abs() <= TOLERANCE_PX
+    && (frame.width() - monitor_rect.width()).abs() <= TOLERANCE_PX
+    && (frame.height() - monitor_rect.height()).abs() <= TOLERANCE_PX
+}
+
+/// Returns whether a native Windows window is currently borderless
+/// fullscreen on `monitor_rect`.
+#[cfg(target_os = "windows")]
+pub fn is_native_borderless_fullscreen(
+  native: &NativeWindow,
+  monitor_rect: &Rect,
+) -> bool {
+  let Ok(frame) = native.frame_with_shadows() else {
+    return false;
+  };
+  let has_caption = native.has_window_style(WS_CAPTION);
+  is_borderless_fullscreen_frame(&frame, monitor_rect, has_caption)
+}
+
+/// Marks a fullscreen or borderless fullscreen window with the Windows
+/// taskbar immediately, then re-confirms briefly (`75ms`, `250ms`,
+/// `500ms`) without continuous polling so the taskbar never pops up on top
+/// after workspace switches or focus transitions.
+#[cfg(target_os = "windows")]
+pub fn confirm_fullscreen_taskbar(
+  native: NativeWindow,
+  monitor_rect: Option<Rect>,
+  is_explicit_fullscreen: bool,
+) {
+  if let Err(err) = native.mark_fullscreen(true) {
+    tracing::warn!("Failed to mark window as fullscreen: {err}");
+  }
+
+  tokio::spawn(async move {
+    for delay_ms in [75u64, 175, 250] {
+      tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+
+      if !native.is_valid() || !native.is_foreground() {
+        break;
+      }
+
+      if !is_explicit_fullscreen
+        && !monitor_rect
+          .as_ref()
+          .is_some_and(|mr| is_native_borderless_fullscreen(&native, mr))
+      {
+        break;
+      }
+
+      _ = native.mark_fullscreen(true);
+    }
+  });
+}
+
+/// Returns whether transparency should be skipped for a window with the
+/// given state, visible frame, and monitor bounds.
+///
+/// Matches explicit fullscreen states as well as borderless fullscreen
+/// windows that cover the full monitor area.
+#[cfg(target_os = "windows")]
+fn should_skip_transparency(
+  state: &WindowState,
+  frame: Option<&Rect>,
+  monitor_rect: Option<&Rect>,
+) -> bool {
+  if matches!(state, WindowState::Fullscreen(_)) {
+    return true;
+  }
+
+  if let (Some(frame), Some(monitor_rect)) = (frame, monitor_rect) {
+    if frame.contains_rect(&monitor_rect.inset(1)) {
+      return true;
+    }
+  }
+
+  false
+}
+
+#[cfg(target_os = "windows")]
+fn is_fullscreen_or_borderless(window: &WindowContainer) -> bool {
+  let monitor_rect = window.monitor().and_then(|m| m.to_rect().ok());
+  if monitor_rect.as_ref().is_some_and(|mr| {
+    is_native_borderless_fullscreen(&window.native(), mr)
+  }) {
+    return true;
+  }
+  let frame = window.native().frame().ok();
+  should_skip_transparency(
+    &window.state(),
+    frame.as_ref(),
+    monitor_rect.as_ref(),
+  )
+}
+
+#[cfg(target_os = "windows")]
+fn desired_transparency_alpha(
+  window: &WindowContainer,
+  effect_config: &WindowEffectConfig,
+) -> Option<u8> {
+  if is_fullscreen_or_borderless(window)
+    || !effect_config.transparency.enabled
+  {
+    None
+  } else {
+    Some(effect_config.transparency.opacity.to_alpha())
+  }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_proxy_border_color(
+  is_fullscreen_or_borderless: bool,
+  effect_config: &WindowEffectConfig,
+  tacky_borders_active: bool,
+) -> Option<Color> {
+  if is_fullscreen_or_borderless {
+    return None;
+  }
+  (effect_config.border.enabled || tacky_borders_active)
+    .then(|| effect_config.border.color.clone())
+}
+
+#[cfg(target_os = "windows")]
+fn proxy_border_color(
+  window: &WindowContainer,
+  is_focused: bool,
+  config: &UserConfig,
+) -> Option<Color> {
+  let effect_config = if is_focused {
+    &config.value.window_effects.focused_window
+  } else {
+    &config.value.window_effects.other_windows
+  };
+  resolve_proxy_border_color(
+    is_fullscreen_or_borderless(window),
+    effect_config,
+    has_tacky_borders(),
+  )
+}
+
+/// If `window` is hidden behind an active DWM proxy overlay, updates the
+/// proxy's live opacity, border color, and deferred restore alpha instead
+/// of mutating the real window's `LWA_ALPHA = 0`.
+#[cfg(target_os = "windows")]
+fn sync_proxy_transparency(
+  window: &WindowContainer,
+  is_focused: bool,
+  animations: &mut WindowAnimations,
+  config: &UserConfig,
+) -> bool {
+  let window_id = window.native().id();
+  if !animations.is_proxy_active(window_id) {
+    return false;
+  }
+
+  let effect_config = if is_focused {
+    &config.value.window_effects.focused_window
+  } else {
+    &config.value.window_effects.other_windows
+  };
+  let target_alpha = desired_transparency_alpha(window, effect_config);
+  let border_color = proxy_border_color(window, is_focused, config);
+  if !animations.update_proxy_appearance(
+    window_id,
+    target_alpha,
+    border_color,
+  ) {
+    return false;
+  }
+
+  window.set_has_applied_transparency(target_alpha.is_some());
+  apply_window_effects(
+    window,
+    is_focused,
+    AnimatedEffects {
+      border: false,
+      transparency: true,
+    },
+    animations,
+    config,
+  );
+  true
+}
+
 #[cfg(target_os = "windows")]
 fn apply_transparency_effect(
   window: &WindowContainer,
   effect_config: &WindowEffectConfig,
+  animations: &WindowAnimations,
 ) {
-  let transparency = if effect_config.transparency.enabled {
-    &effect_config.transparency.opacity
-  } else {
-    // Reset the transparency to default.
-    &OpacityValue::from_alpha(u8::MAX)
-  };
+  let window_id = window.native().id();
+  if animations.is_proxy_active(window_id) {
+    let target_alpha = desired_transparency_alpha(window, effect_config);
+    if animations.update_proxy_opacity(window_id, target_alpha) {
+      window.set_has_applied_transparency(target_alpha.is_some());
+      return;
+    }
+  }
 
-  _ = window.native().set_transparency(transparency);
+  if is_fullscreen_or_borderless(window)
+    || !effect_config.transparency.enabled
+  {
+    if window.has_applied_transparency() {
+      _ = window.native().clear_transparency();
+      window.set_has_applied_transparency(false);
+    }
+    return;
+  }
+
+  _ = window
+    .native()
+    .set_transparency(&effect_config.transparency.opacity);
+  window.set_has_applied_transparency(true);
 }
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
   use std::time::Duration;
 
-  use wm_platform::{WindowId, WindowZOrder};
+  use wm_common::{
+    AnimationEasing, DisplayState, FloatingStateConfig,
+    FullscreenStateConfig, GapsConfig, MoveAnimationConfig, WindowState,
+  };
+  use wm_platform::{
+    LengthValue, Rect, RectDelta, WindowId, WindowZOrder,
+  };
 
   use super::{
-    accordion_slide_order, accordion_slide_step, stacked_z_orders,
+    accordion_slide_order, accordion_slide_step,
+    is_borderless_fullscreen_frame, outer_to_visible_rect,
+    plan_initial_placement_animation, plan_move_animation,
+    resolve_proxy_border_color, should_animate_transparency_transition,
+    should_settle_initial_placement, should_skip_transparency,
+    should_use_proxy_move, stacked_z_orders,
+  };
+  use crate::{
+    models::TilingWindow, traits::WindowGetters, user_config::UserConfig,
   };
 
   /// Bug report: focusing a window beside an accordion placed every
@@ -1583,5 +2345,495 @@ mod tests {
       accordion_slide_step(stagger, 7),
       Duration::from_millis(150)
     );
+  }
+
+  fn enabled_move_config(duration_ms: u32) -> MoveAnimationConfig {
+    MoveAnimationConfig {
+      enabled: true,
+      duration_ms,
+      easing: AnimationEasing::EaseOutCubic,
+    }
+  }
+
+  #[test]
+  fn animates_in_place_expansion_when_right_sibling_closes() {
+    let current = Rect::from_xy(14, 54, 940, 1012);
+    let target = Rect::from_xy(14, 54, 1892, 1012);
+
+    let start = plan_move_animation(
+      &current,
+      &target,
+      false,
+      &enabled_move_config(220),
+      &enabled_move_config(180),
+    )
+    .expect("in-place width expansion should animate");
+
+    assert_eq!(start.from, current);
+    assert!(start.animate_size);
+    assert_eq!(start.config.duration_ms, 220);
+    assert_eq!(start.delay, Duration::ZERO);
+  }
+
+  #[test]
+  fn animates_right_tile_expanding_left_from_current_size() {
+    let current = Rect::from_xy(966, 54, 940, 1012);
+    let target = Rect::from_xy(14, 54, 1892, 1012);
+
+    let start = plan_move_animation(
+      &current,
+      &target,
+      false,
+      &enabled_move_config(220),
+      &enabled_move_config(180),
+    )
+    .expect("right tile expanding left should animate");
+
+    assert_eq!(start.from, current);
+    assert!(start.animate_size);
+    assert_eq!(start.config.duration_ms, 220);
+  }
+
+  #[test]
+  fn animates_tile_shrinking_when_new_sibling_opens() {
+    let current = Rect::from_xy(14, 54, 1892, 1012);
+    let target = Rect::from_xy(14, 54, 1892, 500);
+
+    let start = plan_move_animation(
+      &current,
+      &target,
+      false,
+      &enabled_move_config(220),
+      &enabled_move_config(180),
+    )
+    .expect("in-place height shrink should animate");
+
+    assert_eq!(start.from, current);
+    assert!(start.animate_size);
+  }
+
+  #[test]
+  fn position_only_move_skips_size_animation() {
+    let current = Rect::from_xy(14, 54, 940, 1012);
+    let target = Rect::from_xy(966, 54, 940, 1012);
+
+    let start = plan_move_animation(
+      &current,
+      &target,
+      false,
+      &enabled_move_config(220),
+      &enabled_move_config(180),
+    )
+    .expect("swap of equal-sized tiles should animate");
+
+    assert_eq!(start.from, current);
+    assert!(!start.animate_size);
+  }
+
+  #[test]
+  fn fullscreen_transition_respects_fullscreen_config_only() {
+    let current = Rect::from_xy(14, 54, 940, 1012);
+    let target = Rect::from_xy(0, 0, 1920, 1080);
+
+    let disabled_fs = MoveAnimationConfig::default();
+    assert!(plan_move_animation(
+      &current,
+      &target,
+      true,
+      &enabled_move_config(220),
+      &disabled_fs,
+    )
+    .is_none());
+
+    let start = plan_move_animation(
+      &current,
+      &target,
+      true,
+      &disabled_fs,
+      &enabled_move_config(180),
+    )
+    .expect("fullscreen animation should run independently");
+
+    assert_eq!(start.from, current);
+    assert!(start.animate_size);
+    assert_eq!(start.config.duration_ms, 180);
+  }
+
+  #[test]
+  fn skips_noop_or_disabled_window_move() {
+    let rect = Rect::from_xy(14, 54, 940, 1012);
+    assert!(plan_move_animation(
+      &rect,
+      &rect,
+      false,
+      &enabled_move_config(220),
+      &enabled_move_config(180),
+    )
+    .is_none());
+
+    let expanded = Rect::from_xy(14, 54, 1892, 1012);
+    assert!(plan_move_animation(
+      &rect,
+      &expanded,
+      false,
+      &MoveAnimationConfig::default(),
+      &enabled_move_config(180),
+    )
+    .is_none());
+  }
+
+  #[test]
+  fn initial_placement_flag_survives_tiling_state_conversions() {
+    let tiling = TilingWindow::mock().call();
+    tiling.set_has_pending_initial_placement(true);
+
+    let floating = tiling.to_non_tiling(
+      WindowState::Floating(FloatingStateConfig::default()),
+      None,
+    );
+    assert!(floating.has_pending_initial_placement());
+
+    let back_to_tiling = floating.to_tiling(GapsConfig::default());
+    assert!(back_to_tiling.has_pending_initial_placement());
+  }
+
+  #[test]
+  fn plans_fast_initial_placement_animation_when_spawned_off_tile() {
+    let os_rect = Rect::from_xy(100, 100, 516, 389);
+    let tile = Rect::from_xy(959, 54, 954, 1019);
+
+    let start = plan_initial_placement_animation(
+      &os_rect,
+      &tile,
+      &enabled_move_config(220),
+    )
+    .expect("off-tile initial placement should animate quickly");
+
+    assert_eq!(start.from, os_rect);
+    assert!(start.animate_size);
+    assert_eq!(start.config.duration_ms, 140);
+    assert_eq!(start.config.easing, AnimationEasing::EaseOutCubic);
+    assert_eq!(start.delay, Duration::ZERO);
+
+    let shorter = plan_initial_placement_animation(
+      &os_rect,
+      &tile,
+      &enabled_move_config(90),
+    )
+    .expect("shorter configured duration should be preserved");
+    assert_eq!(shorter.config.duration_ms, 90);
+
+    assert!(plan_initial_placement_animation(
+      &tile,
+      &tile,
+      &enabled_move_config(220),
+    )
+    .is_none());
+    assert!(plan_initial_placement_animation(
+      &os_rect,
+      &tile,
+      &enabled_move_config(0),
+    )
+    .is_none());
+    assert!(plan_initial_placement_animation(
+      &os_rect,
+      &tile,
+      &MoveAnimationConfig::default(),
+    )
+    .is_none());
+  }
+
+  #[test]
+  fn converts_outer_rect_to_visible_dwm_frame() {
+    let outer = Rect::from_ltrb(7, 54, 1913, 1073);
+    let shadow_borders = RectDelta::new(
+      LengthValue::from_px(7),
+      LengthValue::from_px(0),
+      LengthValue::from_px(7),
+      LengthValue::from_px(7),
+    );
+
+    assert_eq!(
+      outer_to_visible_rect(&outer, &shadow_borders),
+      Rect::from_ltrb(14, 54, 1906, 1066)
+    );
+  }
+
+  #[test]
+  fn settles_initial_placement_only_for_visible_tiling_or_floating() {
+    let tiling = WindowState::Tiling;
+    let floating = WindowState::Floating(FloatingStateConfig::default());
+    let minimized = WindowState::Minimized;
+    let fullscreen =
+      WindowState::Fullscreen(FullscreenStateConfig::default());
+
+    assert!(should_settle_initial_placement(true, true, &tiling));
+    assert!(should_settle_initial_placement(true, true, &floating));
+    assert!(!should_settle_initial_placement(false, true, &tiling));
+    assert!(!should_settle_initial_placement(true, false, &tiling));
+    assert!(!should_settle_initial_placement(true, true, &minimized));
+    assert!(!should_settle_initial_placement(true, true, &fullscreen));
+  }
+
+  #[test]
+  fn skips_transparency_for_fullscreen_and_borderless() {
+    let monitor = Rect::from_xy(0, 0, 1920, 1080);
+    let normal_tile = Rect::from_xy(14, 54, 940, 1012);
+    let full_tile = Rect::from_xy(14, 54, 1892, 1012);
+    let borderless = Rect::from_xy(0, 0, 1920, 1080);
+    let borderless_1px = Rect::from_xy(1, 1, 1918, 1078);
+
+    let tiling = WindowState::Tiling;
+    let floating = WindowState::Floating(FloatingStateConfig::default());
+    let fs = WindowState::Fullscreen(FullscreenStateConfig {
+      maximized: false,
+      ..FullscreenStateConfig::default()
+    });
+    let fs_max = WindowState::Fullscreen(FullscreenStateConfig {
+      maximized: true,
+      ..FullscreenStateConfig::default()
+    });
+
+    assert!(!should_skip_transparency(
+      &tiling,
+      Some(&normal_tile),
+      Some(&monitor)
+    ));
+    assert!(!should_skip_transparency(
+      &tiling,
+      Some(&full_tile),
+      Some(&monitor)
+    ));
+    assert!(!should_skip_transparency(
+      &floating,
+      Some(&normal_tile),
+      Some(&monitor)
+    ));
+    assert!(should_skip_transparency(
+      &fs,
+      Some(&normal_tile),
+      Some(&monitor)
+    ));
+    assert!(should_skip_transparency(
+      &fs_max,
+      Some(&normal_tile),
+      Some(&monitor)
+    ));
+    assert!(should_skip_transparency(
+      &tiling,
+      Some(&borderless),
+      Some(&monitor)
+    ));
+    assert!(should_skip_transparency(
+      &floating,
+      Some(&borderless_1px),
+      Some(&monitor)
+    ));
+  }
+
+  #[test]
+  fn applied_transparency_flag_survives_tiling_state_conversions() {
+    let tiling = TilingWindow::mock().call();
+    tiling.set_has_applied_transparency(true);
+
+    let floating = tiling.to_non_tiling(
+      WindowState::Floating(FloatingStateConfig::default()),
+      None,
+    );
+    assert!(floating.has_applied_transparency());
+
+    let back_to_tiling = floating.to_tiling(GapsConfig::default());
+    assert!(back_to_tiling.has_applied_transparency());
+  }
+
+  #[test]
+  fn detects_borderless_fullscreen_frames() {
+    let monitor = Rect::from_xy(0, 0, 1920, 1080);
+
+    assert!(is_borderless_fullscreen_frame(&monitor, &monitor, false));
+    assert!(is_borderless_fullscreen_frame(
+      &Rect::from_xy(3, -2, 1915, 1085),
+      &monitor,
+      false
+    ));
+    // Reject maximized windows with a caption bar.
+    assert!(!is_borderless_fullscreen_frame(&monitor, &monitor, true));
+    // Reject tiled windows inside gaps.
+    assert!(!is_borderless_fullscreen_frame(
+      &Rect::from_xy(14, 54, 1892, 1012),
+      &monitor,
+      false
+    ));
+    // Reject small borderless windows on small monitors.
+    let tiny = Rect::from_xy(0, 0, 400, 300);
+    assert!(!is_borderless_fullscreen_frame(&tiny, &tiny, false));
+  }
+
+  #[test]
+  fn marked_fullscreen_flag_survives_tiling_state_conversions() {
+    let tiling = TilingWindow::mock().call();
+    tiling.set_has_marked_fullscreen(true);
+
+    let floating = tiling.to_non_tiling(
+      WindowState::Floating(FloatingStateConfig::default()),
+      None,
+    );
+    assert!(floating.has_marked_fullscreen());
+
+    let back_to_tiling = floating.to_tiling(GapsConfig::default());
+    assert!(back_to_tiling.has_marked_fullscreen());
+  }
+
+  #[test]
+  fn marking_fullscreen_does_not_double_borrow_window() {
+    let window = TilingWindow::mock().call().to_non_tiling(
+      WindowState::Fullscreen(FullscreenStateConfig::default()),
+      None,
+    );
+
+    let mark_result = {
+      let _native = window.native();
+      Ok::<(), ()>(())
+    };
+    if mark_result.is_ok() {
+      window.set_has_marked_fullscreen(true);
+    }
+    assert!(window.has_marked_fullscreen());
+
+    let unmark_result = {
+      let _native = window.native();
+      Ok::<(), ()>(())
+    };
+    if unmark_result.is_ok() {
+      window.set_has_marked_fullscreen(false);
+    }
+    assert!(!window.has_marked_fullscreen());
+  }
+
+  #[test]
+  fn animates_transparency_transition_for_shown_non_fullscreen_windows() {
+    let temp_config = std::env::temp_dir().join(format!(
+      "glazewm-test-transparency-{}.yaml",
+      uuid::Uuid::new_v4()
+    ));
+    let mut config =
+      UserConfig::new(Some(temp_config.clone())).expect("default config");
+    let _ = std::fs::remove_file(temp_config);
+    config.value.animations.window_focus.enabled = true;
+    config
+      .value
+      .window_effects
+      .focused_window
+      .transparency
+      .enabled = true;
+    config
+      .value
+      .window_effects
+      .focused_window
+      .transparency
+      .opacity = wm_platform::OpacityValue(0.99);
+    config
+      .value
+      .window_effects
+      .other_windows
+      .transparency
+      .enabled = true;
+    config
+      .value
+      .window_effects
+      .other_windows
+      .transparency
+      .opacity = wm_platform::OpacityValue(0.97);
+
+    assert!(should_animate_transparency_transition(
+      DisplayState::Shown,
+      &WindowState::Tiling,
+      false,
+      &config,
+    ));
+    assert!(should_animate_transparency_transition(
+      DisplayState::Shown,
+      &WindowState::Floating(FloatingStateConfig::default()),
+      false,
+      &config,
+    ));
+    assert!(!should_animate_transparency_transition(
+      DisplayState::Hidden,
+      &WindowState::Tiling,
+      false,
+      &config,
+    ));
+    assert!(!should_animate_transparency_transition(
+      DisplayState::Shown,
+      &WindowState::Minimized,
+      false,
+      &config,
+    ));
+    assert!(!should_animate_transparency_transition(
+      DisplayState::Shown,
+      &WindowState::Tiling,
+      true,
+      &config,
+    ));
+
+    config.value.animations.window_focus.enabled = false;
+    assert!(!should_animate_transparency_transition(
+      DisplayState::Shown,
+      &WindowState::Tiling,
+      false,
+      &config,
+    ));
+  }
+
+  #[test]
+  fn resolves_proxy_border_color_for_native_and_tacky_borders() {
+    let temp_config = std::env::temp_dir().join(format!(
+      "glazewm-test-proxy-border-{}.yaml",
+      uuid::Uuid::new_v4()
+    ));
+    let mut config =
+      UserConfig::new(Some(temp_config.clone())).expect("default config");
+    let _ = std::fs::remove_file(temp_config);
+
+    let focused = &mut config.value.window_effects.focused_window;
+    focused.border.enabled = false;
+    focused.border.color = wm_platform::Color {
+      r: 0x8d,
+      g: 0xbc,
+      b: 0xff,
+      a: 0xff,
+    };
+
+    assert!(resolve_proxy_border_color(false, focused, false).is_none());
+
+    let tacky = resolve_proxy_border_color(false, focused, true)
+      .expect("tacky-borders active should supply proxy border color");
+    assert_eq!(
+      (tacky.r, tacky.g, tacky.b, tacky.a),
+      (0x8d, 0xbc, 0xff, 0xff)
+    );
+
+    assert!(resolve_proxy_border_color(true, focused, true).is_none());
+
+    focused.border.enabled = true;
+    let native = resolve_proxy_border_color(false, focused, false)
+      .expect("enabled border config should supply proxy border color");
+    assert_eq!(
+      (native.r, native.g, native.b, native.a),
+      (0x8d, 0xbc, 0xff, 0xff)
+    );
+    assert!(resolve_proxy_border_color(true, focused, false).is_none());
+  }
+
+  #[test]
+  fn uses_proxy_move_only_for_visible_immediate_resizes() {
+    assert!(should_use_proxy_move(true, Duration::ZERO, true));
+    assert!(!should_use_proxy_move(true, Duration::ZERO, false));
+    assert!(!should_use_proxy_move(
+      true,
+      Duration::from_millis(80),
+      true
+    ));
+    assert!(!should_use_proxy_move(false, Duration::ZERO, true));
   }
 }
