@@ -3,9 +3,12 @@ use wm_common::{WindowState, WmEvent};
 
 use crate::{
   animations::AnimationKind,
-  commands::container::{
-    detach_container, flatten_child_split_containers,
-    set_focused_descendant,
+  commands::{
+    container::{
+      detach_container, flatten_child_split_containers,
+      set_focused_descendant,
+    },
+    general::is_fullscreen_or_borderless,
   },
   models::WindowContainer,
   traits::{CommonGetters, WindowGetters},
@@ -28,6 +31,10 @@ pub fn unmanage_window(
   state
     .animations
     .cancel(window.native().id(), AnimationKind::Move);
+
+  if is_fullscreen_or_borderless(&window) {
+    state.pending_sync.queue_leaving_fullscreen();
+  }
 
   if state
     .prev_effects_window
@@ -76,4 +83,44 @@ pub fn unmanage_window(
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use tokio::sync::mpsc;
+  use wm_common::{FullscreenStateConfig, WindowState};
+  use wm_platform::Dispatcher;
+
+  use super::unmanage_window;
+  use crate::{
+    commands::container::attach_container,
+    models::{Monitor, TilingWindow, Workspace},
+    wm_state::WmState,
+  };
+
+  #[test]
+  fn queues_leaving_fullscreen_when_unmanaging_fullscreen_window() {
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+
+    let fs_window = TilingWindow::mock().call().to_non_tiling(
+      WindowState::Fullscreen(FullscreenStateConfig::default()),
+      None,
+    );
+    let ws = Workspace::mock()
+      .non_tiling_windows(vec![fs_window.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![ws]).call();
+    attach_container(
+      &monitor.into(),
+      &state.root_container.clone().into(),
+      None,
+    )
+    .expect("attach monitor");
+
+    unmanage_window(fs_window.into(), &mut state)
+      .expect("unmanage fullscreen window");
+    assert!(state.pending_sync.is_leaving_fullscreen());
+  }
 }

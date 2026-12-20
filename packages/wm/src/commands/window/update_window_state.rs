@@ -32,10 +32,15 @@ pub fn update_window_state(
   // Re-evaluate window effects immediately when entering or leaving
   // fullscreen so transparency is cleared/restored even without a focus
   // change.
-  if matches!(window.state(), WindowState::Fullscreen(_))
-    || matches!(target_state, WindowState::Fullscreen(_))
-  {
+  let was_fullscreen =
+    matches!(window.state(), WindowState::Fullscreen(_));
+  let will_be_fullscreen =
+    matches!(target_state, WindowState::Fullscreen(_));
+  if was_fullscreen || will_be_fullscreen {
     state.pending_sync.queue_all_effects_update();
+  }
+  if was_fullscreen && !will_be_fullscreen {
+    state.pending_sync.queue_leaving_fullscreen();
   }
 
   match target_state {
@@ -208,5 +213,66 @@ fn set_non_tiling(
 
       Ok(non_tiling_window.into())
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use tokio::sync::mpsc;
+  use wm_common::{FullscreenStateConfig, WindowState};
+  use wm_platform::Dispatcher;
+
+  use super::update_window_state;
+  use crate::{
+    commands::container::attach_container,
+    models::{Monitor, TilingWindow, Workspace},
+    user_config::UserConfig,
+    wm_state::WmState,
+  };
+
+  #[test]
+  fn queues_leaving_fullscreen_only_when_exiting_fullscreen() {
+    let temp_config = std::env::temp_dir().join(format!(
+      "glazewm-test-update-state-{}.yaml",
+      uuid::Uuid::new_v4()
+    ));
+    let config =
+      UserConfig::new(Some(temp_config.clone())).expect("default config");
+    let _ = std::fs::remove_file(temp_config);
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+
+    let tile = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![tile.clone().into()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![ws]).call();
+    attach_container(
+      &monitor.into(),
+      &state.root_container.clone().into(),
+      None,
+    )
+    .expect("attach monitor");
+
+    let fs_window = update_window_state(
+      tile.into(),
+      WindowState::Fullscreen(FullscreenStateConfig::default()),
+      &mut state,
+      &config,
+    )
+    .expect("enter fullscreen");
+    assert!(!state.pending_sync.is_leaving_fullscreen());
+
+    state.pending_sync.clear();
+    update_window_state(
+      fs_window,
+      WindowState::Tiling,
+      &mut state,
+      &config,
+    )
+    .expect("exit fullscreen");
+    assert!(state.pending_sync.is_leaving_fullscreen());
   }
 }

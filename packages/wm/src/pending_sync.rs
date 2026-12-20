@@ -30,6 +30,10 @@ pub struct PendingSync {
   /// Whether to jump the cursor to the focused container (if enabled in
   /// user config).
   needs_cursor_jump: bool,
+
+  /// Whether this sync transitions away from a fullscreen window (state
+  /// change, unmanage, or workspace switch).
+  is_leaving_fullscreen: bool,
 }
 
 impl PendingSync {
@@ -40,6 +44,7 @@ impl PendingSync {
       || self.needs_focused_effect_update
       || self.needs_all_effects_update
       || self.needs_cursor_jump
+      || self.is_leaving_fullscreen
   }
 
   pub fn clear(&mut self) -> &mut Self {
@@ -49,6 +54,7 @@ impl PendingSync {
     self.needs_focused_effect_update = false;
     self.needs_all_effects_update = false;
     self.needs_cursor_jump = false;
+    self.is_leaving_fullscreen = false;
     self
   }
 
@@ -116,6 +122,11 @@ impl PendingSync {
     self
   }
 
+  pub fn queue_leaving_fullscreen(&mut self) -> &mut Self {
+    self.is_leaving_fullscreen = true;
+    self
+  }
+
   pub fn needs_focus_update(&self) -> bool {
     self.needs_focus_update
   }
@@ -130,6 +141,10 @@ impl PendingSync {
 
   pub fn needs_cursor_jump(&self) -> bool {
     self.needs_cursor_jump
+  }
+
+  pub fn is_leaving_fullscreen(&self) -> bool {
+    self.is_leaving_fullscreen
   }
 
   pub fn containers_to_redraw(&self) -> &HashMap<Uuid, Container> {
