@@ -6,13 +6,37 @@ use std::{
   sync::{Arc, Mutex, MutexGuard, PoisonError},
   time::{Duration, Instant},
 };
+#[cfg(target_os = "windows")]
+use std::{
+  collections::VecDeque,
+  sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, SyncSender},
+    Condvar,
+  },
+  thread::{self, JoinHandle},
+};
 
+#[cfg(not(target_os = "windows"))]
 use tokio::{task::JoinHandle, time::MissedTickBehavior};
 use wm_common::AnimationEasing;
+#[cfg(target_os = "windows")]
+use wm_platform::{
+  dwm_flush, set_current_thread_high_priority, Color, DwmProxyHandle,
+  DwmProxyPool, NativeWindow, NativeWindowWindowsExt, OpacityValue,
+};
 use wm_platform::{Rect, WindowId};
 
-/// Interval between animation frames.
+#[cfg(target_os = "windows")]
+use super::{interpolate_rect, move_animation::set_frame};
+
+/// Interval between animation frames on non-Windows platforms.
+#[cfg(not(target_os = "windows"))]
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Fallback sleep if `DwmFlush()` fails on Windows.
+#[cfg(target_os = "windows")]
+const DWM_FLUSH_FALLBACK: Duration = Duration::from_millis(4);
 
 /// Kind of window animation. A window runs at most one animation of each
 /// kind at a time.
@@ -68,7 +92,24 @@ pub struct AnimationSteps {
   pub on_start: Option<FinishFn>,
 }
 
-/// Steps of an animation, shared between its task and the main thread.
+/// Parameters for a GPU-composited DWM thumbnail proxy resize/move.
+#[cfg(target_os = "windows")]
+pub struct ProxyMoveSpec {
+  pub native: NativeWindow,
+  pub from_visible: Rect,
+  pub to_visible: Rect,
+  pub to_outer: Rect,
+  pub move_duration: Duration,
+  pub total_duration: Duration,
+  pub easing: AnimationEasing,
+  pub top_most: bool,
+  pub thumb_opacity: u8,
+  pub restore_opacity: Option<u8>,
+  pub border_color: Option<Color>,
+}
+
+/// Steps of an animation, shared between its task/driver and the main
+/// thread.
 ///
 /// `None` once the animation has finished or been cancelled. Frames are
 /// only drawn while holding the lock, so no frame can land after a
@@ -80,10 +121,29 @@ type SharedSteps = Arc<Mutex<Option<AnimationSteps>>>;
 /// for them can arrive after the animation has ended.
 const SETTLE_TIME: Duration = Duration::from_millis(100);
 
-/// An animation running on the tokio runtime.
+#[cfg(target_os = "windows")]
+struct ProxyAppearance {
+  thumb_opacity: u8,
+  restore_opacity: Option<u8>,
+  border_color: Option<Color>,
+}
+
+#[cfg(target_os = "windows")]
+struct ProxySharedState {
+  current_visible: Arc<Mutex<Rect>>,
+  appearance: Arc<Mutex<ProxyAppearance>>,
+  proxy_active: Arc<AtomicBool>,
+  cancelled: Arc<AtomicBool>,
+  done: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "windows")]
 struct RunningAnimation {
-  steps: SharedSteps,
-  handle: JoinHandle<()>,
+  token: u64,
+  steps: Option<SharedSteps>,
+  proxy: Option<ProxySharedState>,
+  done: Arc<AtomicBool>,
+  cancelled: Arc<AtomicBool>,
 
   /// Frame that the animation moves the window to, if any.
   target: Option<Rect>,
@@ -95,8 +155,574 @@ struct RunningAnimation {
   settles_at: Instant,
 }
 
+#[cfg(target_os = "windows")]
 impl RunningAnimation {
-  /// Stops the animation, finishing it if `finish_on_cancel` is set.
+  fn is_finished(&self) -> bool {
+    self.done.load(Ordering::Acquire)
+  }
+
+  /// Stops the animation, finishing it if `finish_on_cancel` is set, or
+  /// synchronously restoring/releasing the DWM proxy overlay.
+  fn cancel(self, driver: &DriverClient) {
+    self.cancelled.store(true, Ordering::Release);
+    driver.remove_entry(self.token);
+
+    if let Some(proxy) = self.proxy {
+      driver.release_proxy_sync(self.token, &proxy);
+    }
+
+    if let Some(steps_arc) = self.steps {
+      if let Some(mut steps) = lock(&steps_arc).take() {
+        if steps.finish_on_cancel {
+          (steps.finish)();
+        }
+      }
+    }
+  }
+}
+
+#[cfg(target_os = "windows")]
+enum DriverCommand {
+  AcquireProxy {
+    token: u64,
+    src: NativeWindow,
+    visible_rect: Rect,
+    opacity: u8,
+    border_color: Option<Color>,
+    top_most: bool,
+    reply: SyncSender<bool>,
+  },
+  ReleaseProxy {
+    token: u64,
+    native: Option<NativeWindow>,
+    appearance: Option<Arc<Mutex<ProxyAppearance>>>,
+    proxy_active: Option<Arc<AtomicBool>>,
+    reply: SyncSender<()>,
+  },
+}
+
+#[cfg(target_os = "windows")]
+struct StepsDriverEntry {
+  steps: SharedSteps,
+  started_at: Instant,
+  delay: Duration,
+  duration: Duration,
+  easing: AnimationEasing,
+  began: bool,
+  cancelled: Arc<AtomicBool>,
+  done: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "windows")]
+struct ProxyDriverEntry {
+  native: NativeWindow,
+  from_visible: Rect,
+  to_visible: Rect,
+  to_outer: Rect,
+  started_at: Instant,
+  move_duration: Duration,
+  total_duration: Duration,
+  easing: AnimationEasing,
+  shared: ProxySharedState,
+}
+
+#[cfg(target_os = "windows")]
+enum DriverEntry {
+  Steps(StepsDriverEntry),
+  Proxy(ProxyDriverEntry),
+}
+
+#[cfg(target_os = "windows")]
+impl DriverEntry {
+  fn is_done_or_cancelled(&self) -> bool {
+    match self {
+      Self::Steps(entry) => {
+        entry.done.load(Ordering::Acquire)
+          || entry.cancelled.load(Ordering::Acquire)
+      }
+      Self::Proxy(entry) => {
+        entry.shared.done.load(Ordering::Acquire)
+          || entry.shared.cancelled.load(Ordering::Acquire)
+      }
+    }
+  }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct DriverState {
+  entries: HashMap<u64, DriverEntry>,
+  commands: VecDeque<DriverCommand>,
+  shutdown: bool,
+}
+
+#[cfg(target_os = "windows")]
+struct DriverClient {
+  shared: Arc<(Mutex<DriverState>, Condvar)>,
+  thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+impl DriverClient {
+  fn new() -> Self {
+    let shared =
+      Arc::new((Mutex::new(DriverState::default()), Condvar::new()));
+    let worker_shared = Arc::clone(&shared);
+
+    let thread = thread::Builder::new()
+      .name("glazewm-anim".to_string())
+      .spawn(move || driver_thread_main(worker_shared))
+      .ok();
+
+    Self { shared, thread }
+  }
+
+  fn push_entry(&self, token: u64, entry: DriverEntry) {
+    let (mutex, cvar) = &*self.shared;
+    let mut state = lock(mutex);
+    state.entries.insert(token, entry);
+    cvar.notify_one();
+  }
+
+  fn remove_entry(&self, token: u64) {
+    let (mutex, _) = &*self.shared;
+    let mut state = lock(mutex);
+    state.entries.remove(&token);
+  }
+
+  fn acquire_proxy_sync(&self, token: u64, spec: &ProxyMoveSpec) -> bool {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (mutex, cvar) = &*self.shared;
+    {
+      let mut state = lock(mutex);
+      if state.shutdown {
+        return false;
+      }
+      state.commands.push_back(DriverCommand::AcquireProxy {
+        token,
+        src: spec.native.clone(),
+        visible_rect: spec.from_visible.clone(),
+        opacity: spec.thumb_opacity,
+        border_color: spec.border_color.clone(),
+        top_most: spec.top_most,
+        reply: tx,
+      });
+      cvar.notify_one();
+    }
+    rx.recv().unwrap_or(false)
+  }
+
+  fn release_proxy_sync(&self, token: u64, proxy: &ProxySharedState) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (mutex, cvar) = &*self.shared;
+    {
+      let mut state = lock(mutex);
+      if state.shutdown {
+        return;
+      }
+      state.commands.push_back(DriverCommand::ReleaseProxy {
+        token,
+        native: None,
+        appearance: Some(Arc::clone(&proxy.appearance)),
+        proxy_active: Some(Arc::clone(&proxy.proxy_active)),
+        reply: tx,
+      });
+      cvar.notify_one();
+    }
+    let _ = rx.recv();
+  }
+
+  fn release_proxy_no_restore_sync(&self, token: u64) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (mutex, cvar) = &*self.shared;
+    {
+      let mut state = lock(mutex);
+      if state.shutdown {
+        return;
+      }
+      state.commands.push_back(DriverCommand::ReleaseProxy {
+        token,
+        native: None,
+        appearance: None,
+        proxy_active: None,
+        reply: tx,
+      });
+      cvar.notify_one();
+    }
+    let _ = rx.recv();
+  }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DriverClient {
+  fn drop(&mut self) {
+    {
+      let (mutex, cvar) = &*self.shared;
+      let mut state = lock(mutex);
+      state.shutdown = true;
+      state.entries.clear();
+      cvar.notify_all();
+    }
+    if let Some(handle) = self.thread.take() {
+      let _ = handle.join();
+    }
+  }
+}
+
+#[cfg(target_os = "windows")]
+fn restore_window_opacity(
+  native: &NativeWindow,
+  restore_opacity: Option<u8>,
+) {
+  match restore_opacity {
+    Some(alpha) => {
+      if let Err(err) =
+        native.set_transparency(&OpacityValue::from_alpha(alpha))
+      {
+        tracing::debug!(
+          "Failed to restore window alpha after proxy move: {err}"
+        );
+      }
+    }
+    None => {
+      if let Err(err) = native.clear_transparency() {
+        tracing::debug!(
+          "Failed to clear temporary transparency after proxy move: {err}"
+        );
+      }
+    }
+  }
+}
+
+#[cfg(target_os = "windows")]
+fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
+  set_current_thread_high_priority();
+
+  let mut proxy_pool = DwmProxyPool::new();
+  let mut proxy_handles: HashMap<u64, DwmProxyHandle> = HashMap::new();
+  let mut proxy_natives: HashMap<u64, NativeWindow> = HashMap::new();
+
+  let (mutex, cvar) = &*shared;
+  let mut last_tick = Instant::now();
+
+  loop {
+    let commands: Vec<DriverCommand>;
+    let had_commands: bool;
+    {
+      let mut state = lock(mutex);
+      state
+        .entries
+        .retain(|_, entry| !entry.is_done_or_cancelled());
+
+      while state.commands.is_empty()
+        && state.entries.is_empty()
+        && !state.shutdown
+      {
+        state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+        state
+          .entries
+          .retain(|_, entry| !entry.is_done_or_cancelled());
+      }
+
+      if state.shutdown && state.commands.is_empty() {
+        break;
+      }
+
+      commands = state.commands.drain(..).collect();
+      had_commands = !commands.is_empty();
+    }
+
+    if had_commands {
+      proxy_pool.pump_messages();
+
+      for command in commands {
+        match command {
+          DriverCommand::AcquireProxy {
+            token,
+            src,
+            visible_rect,
+            opacity,
+            border_color,
+            top_most,
+            reply,
+          } => {
+            let acquired = proxy_pool.acquire(
+              &src,
+              &visible_rect,
+              opacity,
+              border_color.as_ref(),
+              top_most,
+            );
+            let ok = if let Some(handle) = acquired {
+              proxy_handles.insert(token, handle);
+              proxy_natives.insert(token, src);
+              true
+            } else {
+              false
+            };
+            let _ = reply.send(ok);
+          }
+          DriverCommand::ReleaseProxy {
+            token,
+            native,
+            appearance,
+            proxy_active,
+            reply,
+          } => {
+            let stored_native = proxy_natives.remove(&token);
+            if let Some(handle) = proxy_handles.remove(&token) {
+              if let Some(restore_native) =
+                native.as_ref().or(stored_native.as_ref())
+              {
+                if let Some(appearance_arc) = &appearance {
+                  let restore_opacity =
+                    lock(appearance_arc).restore_opacity;
+                  restore_window_opacity(restore_native, restore_opacity);
+                }
+              }
+              proxy_pool.release(handle);
+            }
+            if let Some(active_flag) = proxy_active {
+              active_flag.store(false, Ordering::Release);
+            }
+            let _ = reply.send(());
+          }
+        }
+      }
+
+      let has_entries = !lock(mutex).entries.is_empty();
+      if !has_entries || last_tick.elapsed() < Duration::from_millis(5) {
+        continue;
+      }
+      // Fall through without waiting for `DwmFlush()` so already-running
+      // sibling animations don't drop a 6ms vblank while a second proxy
+      // is acquired.
+    }
+
+    proxy_pool.pump_messages();
+    if !had_commands && !dwm_flush() {
+      thread::sleep(DWM_FLUSH_FALLBACK);
+    }
+
+    let now = Instant::now();
+    last_tick = now;
+
+    // Snapshot active entries under the outer lock, then release it
+    // before invoking any frame/finish callbacks or Win32 calls.
+    enum TickItem {
+      Steps {
+        token: u64,
+        steps: SharedSteps,
+        should_begin: bool,
+        progress: Option<f32>,
+        easing: AnimationEasing,
+        cancelled: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+      },
+      Proxy {
+        token: u64,
+        native: NativeWindow,
+        from_visible: Rect,
+        to_visible: Rect,
+        to_outer: Rect,
+        elapsed: Duration,
+        move_duration: Duration,
+        total_duration: Duration,
+        easing: AnimationEasing,
+        current_visible: Arc<Mutex<Rect>>,
+        appearance: Arc<Mutex<ProxyAppearance>>,
+        proxy_active: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+      },
+    }
+
+    let batch: Vec<TickItem> = {
+      let mut state = lock(mutex);
+      state
+        .entries
+        .retain(|_, entry| !entry.is_done_or_cancelled());
+
+      let mut items = Vec::with_capacity(state.entries.len());
+      for (&token, entry) in &mut state.entries {
+        match entry {
+          DriverEntry::Steps(s) => {
+            let elapsed_since_start =
+              now.saturating_duration_since(s.started_at);
+            if elapsed_since_start < s.delay {
+              continue;
+            }
+            let should_begin = !s.began;
+            s.began = true;
+            let active_elapsed =
+              elapsed_since_start.saturating_sub(s.delay);
+            let p = progress(active_elapsed, s.duration);
+            items.push(TickItem::Steps {
+              token,
+              steps: Arc::clone(&s.steps),
+              should_begin,
+              progress: Some(p),
+              easing: s.easing,
+              cancelled: Arc::clone(&s.cancelled),
+              done: Arc::clone(&s.done),
+            });
+          }
+          DriverEntry::Proxy(p) => {
+            let elapsed = now.saturating_duration_since(p.started_at);
+            items.push(TickItem::Proxy {
+              token,
+              native: p.native.clone(),
+              from_visible: p.from_visible.clone(),
+              to_visible: p.to_visible.clone(),
+              to_outer: p.to_outer.clone(),
+              elapsed,
+              move_duration: p.move_duration,
+              total_duration: p.total_duration,
+              easing: p.easing,
+              current_visible: Arc::clone(&p.shared.current_visible),
+              appearance: Arc::clone(&p.shared.appearance),
+              proxy_active: Arc::clone(&p.shared.proxy_active),
+              cancelled: Arc::clone(&p.shared.cancelled),
+              done: Arc::clone(&p.shared.done),
+            });
+          }
+        }
+      }
+      items
+    };
+
+    let mut finished_tokens = Vec::new();
+
+    for item in batch {
+      match item {
+        TickItem::Steps {
+          token,
+          steps,
+          should_begin,
+          progress: maybe_progress,
+          easing,
+          cancelled,
+          done,
+        } => {
+          if cancelled.load(Ordering::Acquire) {
+            finished_tokens.push(token);
+            continue;
+          }
+          if should_begin {
+            begin(&steps);
+          }
+          if let Some(p) = maybe_progress {
+            if !advance(&steps, p, easing) {
+              done.store(true, Ordering::Release);
+              finished_tokens.push(token);
+            }
+          }
+        }
+        TickItem::Proxy {
+          token,
+          native,
+          from_visible,
+          to_visible,
+          to_outer,
+          elapsed,
+          move_duration,
+          total_duration,
+          easing,
+          current_visible,
+          appearance,
+          proxy_active,
+          cancelled,
+          done,
+        } => {
+          if cancelled.load(Ordering::Acquire) {
+            finished_tokens.push(token);
+            continue;
+          }
+
+          if elapsed < move_duration {
+            let p = progress(elapsed, move_duration);
+            let eased = easing.apply(p);
+            let rect = interpolate_rect(&from_visible, &to_visible, eased);
+            *lock(&current_visible) = rect.clone();
+
+            let (thumb_opacity, border_color) = {
+              let guard = lock(&appearance);
+              (guard.thumb_opacity, guard.border_color.clone())
+            };
+            if let Some(handle) = proxy_handles.get_mut(&token) {
+              proxy_pool.update(
+                handle,
+                &rect,
+                thumb_opacity,
+                border_color.as_ref(),
+              );
+            }
+          } else {
+            // Glide completed: restore real window opacity first, then
+            // release the overlay so there is never a blank frame.
+            if let Some(handle) = proxy_handles.remove(&token) {
+              proxy_natives.remove(&token);
+              let restore_opacity = lock(&appearance).restore_opacity;
+              restore_window_opacity(&native, restore_opacity);
+              proxy_pool.release(handle);
+              proxy_active.store(false, Ordering::Release);
+            }
+
+            // Guard target outer frame during any trailing settle tail
+            // (and once on final completion).
+            if native
+              .frame_with_shadows()
+              .is_ok_and(|current| current != to_outer)
+            {
+              if let Err(err) = set_frame(&native, &to_outer, true) {
+                tracing::debug!(
+                  "Failed to settle window after proxy move: {err}"
+                );
+              }
+            }
+
+            if elapsed >= total_duration {
+              done.store(true, Ordering::Release);
+              finished_tokens.push(token);
+            }
+          }
+        }
+      }
+    }
+
+    if !finished_tokens.is_empty() {
+      let mut state = lock(mutex);
+      for token in finished_tokens {
+        state.entries.remove(&token);
+      }
+    }
+  }
+
+  // Clean up any remaining proxy handles on the owning thread before
+  // exiting so no window is stranded invisible or leaves an orphan HWND.
+  for (token, handle) in proxy_handles.drain() {
+    if let Some(native) = proxy_natives.remove(&token) {
+      restore_window_opacity(&native, Some(u8::MAX));
+    }
+    proxy_pool.release(handle);
+  }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct RunningAnimation {
+  steps: SharedSteps,
+  handle: JoinHandle<()>,
+  target: Option<Rect>,
+  starts_at: Instant,
+  settles_at: Instant,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl RunningAnimation {
+  fn is_finished(&self) -> bool {
+    self.handle.is_finished()
+  }
+
   fn cancel(self) {
     self.handle.abort();
 
@@ -112,15 +738,29 @@ impl RunningAnimation {
 #[derive(Default)]
 pub struct WindowAnimations {
   running: HashMap<(WindowId, AnimationKind), RunningAnimation>,
+  #[cfg(target_os = "windows")]
+  driver: Option<DriverClient>,
+  #[cfg(target_os = "windows")]
+  next_token: u64,
 }
 
 impl WindowAnimations {
+  #[cfg(target_os = "windows")]
+  fn ensure_driver(&mut self) -> &DriverClient {
+    self.driver.get_or_insert_with(DriverClient::new)
+  }
+
+  #[cfg(target_os = "windows")]
+  fn alloc_token(&mut self) -> u64 {
+    self.next_token = self.next_token.wrapping_add(1).max(1);
+    self.next_token
+  }
+
   /// Starts an animation on a window.
   ///
   /// Cancels any running animation of the same kind on the window first.
   /// The first frame is drawn before returning, so the window never shows
-  /// its final state before animating. Must be called from within a tokio
-  /// runtime.
+  /// its final state before animating.
   pub fn start(
     &mut self,
     window_id: WindowId,
@@ -133,7 +773,7 @@ impl WindowAnimations {
 
     let now = Instant::now();
     self.running.retain(|_, animation| {
-      !animation.handle.is_finished() || now < animation.settles_at
+      !animation.is_finished() || now < animation.settles_at
     });
 
     let target = steps.target.clone();
@@ -156,23 +796,246 @@ impl WindowAnimations {
       return;
     }
 
-    let handle = tokio::spawn(run_animation(
-      Arc::clone(&steps),
-      delay,
-      duration,
-      easing,
-    ));
+    #[cfg(target_os = "windows")]
+    {
+      let token = self.alloc_token();
+      let cancelled = Arc::new(AtomicBool::new(false));
+      let done = Arc::new(AtomicBool::new(false));
+      let entry = DriverEntry::Steps(StepsDriverEntry {
+        steps: Arc::clone(&steps),
+        started_at: now,
+        delay,
+        duration,
+        easing,
+        began: delay.is_zero(),
+        cancelled: Arc::clone(&cancelled),
+        done: Arc::clone(&done),
+      });
+      self.ensure_driver().push_entry(token, entry);
+
+      self.running.insert(
+        (window_id, kind),
+        RunningAnimation {
+          token,
+          steps: Some(steps),
+          proxy: None,
+          done,
+          cancelled,
+          target,
+          starts_at: now + delay,
+          settles_at: now + delay + duration + SETTLE_TIME,
+        },
+      );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+      let handle = tokio::spawn(run_animation(
+        Arc::clone(&steps),
+        delay,
+        duration,
+        easing,
+      ));
+
+      self.running.insert(
+        (window_id, kind),
+        RunningAnimation {
+          steps,
+          handle,
+          target,
+          starts_at: now + delay,
+          settles_at: now + delay + duration + SETTLE_TIME,
+        },
+      );
+    }
+  }
+
+  /// Starts a 165Hz GPU-composited DWM thumbnail proxy resize/move for
+  /// `window_id`, hiding the real window via `LWA_ALPHA = 0` while the
+  /// overlay glides smoothly from `from_visible` to `to_visible`.
+  ///
+  /// Returns `false` if the proxy could not be initialized (the caller
+  /// should fall back to direct `SetWindowPos` animation).
+  #[cfg(target_os = "windows")]
+  pub fn start_proxy_move(
+    &mut self,
+    window_id: WindowId,
+    spec: ProxyMoveSpec,
+  ) -> bool {
+    self.cancel(window_id, AnimationKind::Move);
+
+    let now = Instant::now();
+    self.running.retain(|_, animation| {
+      !animation.is_finished() || now < animation.settles_at
+    });
+
+    if spec.move_duration.is_zero() {
+      return false;
+    }
+
+    let token = self.alloc_token();
+    if !self.ensure_driver().acquire_proxy_sync(token, &spec) {
+      return false;
+    }
+
+    // Real window becomes invisible only after the overlay is already
+    // visible over `from_visible` pixel-for-pixel.
+    if spec
+      .native
+      .set_transparency(&OpacityValue::from_alpha(0))
+      .is_err()
+    {
+      self.ensure_driver().release_proxy_no_restore_sync(token);
+      return false;
+    }
+
+    let current_visible = Arc::new(Mutex::new(spec.from_visible.clone()));
+    let appearance = Arc::new(Mutex::new(ProxyAppearance {
+      thumb_opacity: spec.thumb_opacity,
+      restore_opacity: spec.restore_opacity,
+      border_color: spec.border_color,
+    }));
+    let proxy_active = Arc::new(AtomicBool::new(true));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let total_duration = spec.total_duration.max(spec.move_duration);
+    let target = spec.to_outer.clone();
+
+    let shared_for_driver = ProxySharedState {
+      current_visible: Arc::clone(&current_visible),
+      appearance: Arc::clone(&appearance),
+      proxy_active: Arc::clone(&proxy_active),
+      cancelled: Arc::clone(&cancelled),
+      done: Arc::clone(&done),
+    };
+    let shared_for_running = ProxySharedState {
+      current_visible,
+      appearance,
+      proxy_active,
+      cancelled: Arc::clone(&cancelled),
+      done: Arc::clone(&done),
+    };
+
+    self.ensure_driver().push_entry(
+      token,
+      DriverEntry::Proxy(ProxyDriverEntry {
+        native: spec.native,
+        from_visible: spec.from_visible,
+        to_visible: spec.to_visible,
+        to_outer: spec.to_outer,
+        started_at: now,
+        move_duration: spec.move_duration,
+        total_duration,
+        easing: spec.easing,
+        shared: shared_for_driver,
+      }),
+    );
 
     self.running.insert(
-      (window_id, kind),
+      (window_id, AnimationKind::Move),
       RunningAnimation {
-        steps,
-        handle,
-        target,
-        starts_at: now + delay,
-        settles_at: now + delay + duration + SETTLE_TIME,
+        token,
+        steps: None,
+        proxy: Some(shared_for_running),
+        done,
+        cancelled,
+        target: Some(target),
+        starts_at: now,
+        settles_at: now + total_duration + SETTLE_TIME,
       },
     );
+
+    true
+  }
+
+  /// Returns the current interpolated visible rect of an active DWM
+  /// proxy animation on `window_id`, if any.
+  #[cfg(target_os = "windows")]
+  #[must_use]
+  pub fn active_proxy_visible_rect(
+    &self,
+    window_id: WindowId,
+  ) -> Option<Rect> {
+    let animation = self.running.get(&(window_id, AnimationKind::Move))?;
+    let proxy = animation.proxy.as_ref()?;
+    if !proxy.proxy_active.load(Ordering::Acquire) {
+      return None;
+    }
+    Some(lock(&proxy.current_visible).clone())
+  }
+
+  /// Returns whether `window_id` is currently hidden behind an active DWM
+  /// thumbnail proxy overlay.
+  #[cfg(target_os = "windows")]
+  #[must_use]
+  pub fn is_proxy_active(&self, window_id: WindowId) -> bool {
+    self
+      .running
+      .get(&(window_id, AnimationKind::Move))
+      .and_then(|animation| animation.proxy.as_ref())
+      .is_some_and(|proxy| proxy.proxy_active.load(Ordering::Acquire))
+  }
+
+  /// Updates the live thumbnail opacity and deferred restore opacity of
+  /// an active DWM proxy without unhiding the real window mid-flight.
+  ///
+  /// Returns `true` if a proxy was active and absorbed the update.
+  #[cfg(target_os = "windows")]
+  pub fn update_proxy_opacity(
+    &self,
+    window_id: WindowId,
+    target_opacity: Option<u8>,
+  ) -> bool {
+    let Some(proxy) = self
+      .running
+      .get(&(window_id, AnimationKind::Move))
+      .and_then(|animation| animation.proxy.as_ref())
+    else {
+      return false;
+    };
+
+    if !proxy.proxy_active.load(Ordering::Acquire) {
+      return false;
+    }
+
+    let mut guard = lock(&proxy.appearance);
+    guard.thumb_opacity = target_opacity.unwrap_or(u8::MAX);
+    guard.restore_opacity = target_opacity;
+    drop(guard);
+    proxy.proxy_active.load(Ordering::Acquire)
+  }
+
+  /// Updates the live thumbnail opacity, deferred restore opacity, and
+  /// hardware DWM border color of an active DWM proxy without unhiding
+  /// the real window mid-flight.
+  ///
+  /// Returns `true` if a proxy was active and absorbed the update.
+  #[cfg(target_os = "windows")]
+  pub fn update_proxy_appearance(
+    &self,
+    window_id: WindowId,
+    target_opacity: Option<u8>,
+    border_color: Option<Color>,
+  ) -> bool {
+    let Some(proxy) = self
+      .running
+      .get(&(window_id, AnimationKind::Move))
+      .and_then(|animation| animation.proxy.as_ref())
+    else {
+      return false;
+    };
+
+    if !proxy.proxy_active.load(Ordering::Acquire) {
+      return false;
+    }
+
+    let mut guard = lock(&proxy.appearance);
+    guard.thumb_opacity = target_opacity.unwrap_or(u8::MAX);
+    guard.restore_opacity = target_opacity;
+    guard.border_color = border_color;
+    drop(guard);
+    proxy.proxy_active.load(Ordering::Acquire)
   }
 
   /// Whether the window has an animation of the given kind that is still
@@ -186,8 +1049,7 @@ impl WindowAnimations {
       .running
       .get(&(window_id, kind))
       .is_some_and(|animation| {
-        !animation.handle.is_finished()
-          && Instant::now() < animation.starts_at
+        !animation.is_finished() && Instant::now() < animation.starts_at
       })
   }
 
@@ -203,7 +1065,7 @@ impl WindowAnimations {
       .running
       .get(&(window_id, kind))
       .is_some_and(|animation| {
-        !animation.handle.is_finished()
+        !animation.is_finished()
           && animation.target.as_ref() == Some(target)
       })
   }
@@ -227,20 +1089,41 @@ impl WindowAnimations {
   /// Cancels the window's running animation of the given kind, if any.
   pub fn cancel(&mut self, window_id: WindowId, kind: AnimationKind) {
     if let Some(animation) = self.running.remove(&(window_id, kind)) {
+      #[cfg(target_os = "windows")]
+      if let Some(driver) = &self.driver {
+        animation.cancel(driver);
+      }
+      #[cfg(not(target_os = "windows"))]
       animation.cancel();
     }
   }
 
   /// Cancels all running animations.
   pub fn cancel_all(&mut self) {
-    for (_, animation) in self.running.drain() {
+    let entries = self.running.drain().collect::<Vec<_>>();
+    #[cfg(target_os = "windows")]
+    if let Some(driver) = &self.driver {
+      for (_, animation) in entries {
+        animation.cancel(driver);
+      }
+    }
+    #[cfg(not(target_os = "windows"))]
+    for (_, animation) in entries {
       animation.cancel();
     }
   }
 }
 
+#[cfg(target_os = "windows")]
+impl Drop for WindowAnimations {
+  fn drop(&mut self) {
+    self.cancel_all();
+  }
+}
+
 /// Draws frames of an animation until it completes, after holding its
 /// first frame for `delay`.
+#[cfg(not(target_os = "windows"))]
 async fn run_animation(
   steps: SharedSteps,
   delay: Duration,
@@ -543,6 +1426,7 @@ mod tests {
       &target
     ));
   }
+
   #[tokio::test]
   async fn holds_first_frame_for_delay() {
     let mut animations = WindowAnimations::default();
@@ -563,6 +1447,7 @@ mod tests {
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(calls.finish_count(), 1);
   }
+
   #[tokio::test]
   async fn zero_duration_with_delay_draws_first_frame() {
     let mut animations = WindowAnimations::default();

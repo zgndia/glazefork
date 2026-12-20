@@ -1,5 +1,6 @@
 use wm_common::{
-  FocusAnimationEffect, WindowEffectsConfig, WindowFocusAnimationConfig,
+  FocusAnimationEffect, WindowEffectConfig, WindowEffectsConfig,
+  WindowFocusAnimationConfig,
 };
 use wm_platform::{
   Color, NativeWindow, NativeWindowWindowsExt, OpacityValue, WS_EX_LAYERED,
@@ -56,6 +57,62 @@ pub fn focus_animation(
     .contains(&FocusAnimationEffect::Glow)
     .then(|| GlowEffect::new(animation_config, effects_config));
 
+  build_focus_animation(native, fade, glow)
+}
+
+/// Builds a symmetric transparency fade animation for focus transitions
+/// between `focused_window` and `other_windows` opacities.
+pub fn transparency_transition_animation(
+  native: &NativeWindow,
+  effects_config: &WindowEffectsConfig,
+  is_focusing: bool,
+  glow_config: Option<&WindowFocusAnimationConfig>,
+) -> Option<FocusAnimation> {
+  let fade = FadeEffect::for_focus_transition(effects_config, is_focusing);
+  let glow = if is_focusing {
+    glow_config
+      .filter(|c| c.effects.contains(&FocusAnimationEffect::Glow))
+      .map(|c| GlowEffect::new(c, effects_config))
+  } else {
+    None
+  };
+
+  build_focus_animation(native, fade, glow)
+}
+
+/// Returns the effective opacity (`0.0..=1.0`) for a window effect config.
+pub fn effective_transparency_opacity(effect: &WindowEffectConfig) -> f32 {
+  if effect.transparency.enabled {
+    effect.transparency.opacity.0.clamp(0.0, 1.0)
+  } else {
+    1.0
+  }
+}
+
+/// Returns whether focused and unfocused window transparency produce
+/// different Win32 alpha values.
+pub fn has_transparency_focus_delta(
+  effects_config: &WindowEffectsConfig,
+) -> bool {
+  if !effects_config.focused_window.transparency.enabled
+    && !effects_config.other_windows.transparency.enabled
+  {
+    return false;
+  }
+
+  let focused =
+    effective_transparency_opacity(&effects_config.focused_window);
+  let other =
+    effective_transparency_opacity(&effects_config.other_windows);
+
+  OpacityValue(focused).to_alpha() != OpacityValue(other).to_alpha()
+}
+
+fn build_focus_animation(
+  native: &NativeWindow,
+  fade: Option<FadeEffect>,
+  glow: Option<GlowEffect>,
+) -> Option<FocusAnimation> {
   if fade.is_none() && glow.is_none() {
     return None;
   }
@@ -67,16 +124,32 @@ pub fn focus_animation(
   let frame_fade = fade.clone();
   let frame_glow = glow.clone();
   let native = native.clone();
+  let mut last_alpha: Option<u8> = None;
+  let mut last_color: Option<(u8, u8, u8, u8)> = None;
 
   let steps = AnimationSteps {
     frame: Box::new(move |eased| {
-      let fade_res = frame_fade
-        .as_ref()
-        .map_or(Ok(()), |fade| fade.draw(&frame_native, eased));
+      let fade_res = frame_fade.as_ref().map_or(Ok(()), |fade| {
+        let opacity = fade.opacity_at(eased);
+        let alpha = OpacityValue(opacity).to_alpha();
+        if last_alpha == Some(alpha) {
+          return Ok(());
+        }
+        fade.draw_alpha(&frame_native, alpha)?;
+        last_alpha = Some(alpha);
+        Ok(())
+      });
 
-      let glow_res = frame_glow
-        .as_ref()
-        .map_or(Ok(()), |glow| glow.draw(&frame_native, eased));
+      let glow_res = frame_glow.as_ref().map_or(Ok(()), |glow| {
+        let color = glow.color_at(eased);
+        let rgba = (color.r, color.g, color.b, color.a);
+        if last_color == Some(rgba) {
+          return Ok(());
+        }
+        frame_native.set_border_color(Some(&color))?;
+        last_color = Some(rgba);
+        Ok(())
+      });
 
       // A single effect can fail without the window being gone (e.g.
       // border colors are unsupported on Windows 10), in which case the
@@ -163,12 +236,57 @@ impl FadeEffect {
     })
   }
 
-  /// Draws the frame for the eased progress.
-  fn draw(&self, native: &NativeWindow, eased: f32) -> anyhow::Result<()> {
-    let opacity =
-      interpolate_f32(self.from, self.to, eased).clamp(self.from, self.to);
+  /// Creates a fade between focused and unfocused transparency opacities.
+  fn for_focus_transition(
+    effects_config: &WindowEffectsConfig,
+    is_focusing: bool,
+  ) -> Option<Self> {
+    let focused_enabled =
+      effects_config.focused_window.transparency.enabled;
+    let other_enabled = effects_config.other_windows.transparency.enabled;
 
-    native.set_transparency(&OpacityValue(opacity))?;
+    if !focused_enabled && !other_enabled {
+      return None;
+    }
+
+    let focused =
+      effective_transparency_opacity(&effects_config.focused_window);
+    let other =
+      effective_transparency_opacity(&effects_config.other_windows);
+
+    let (from, to, target_enabled) = if is_focusing {
+      (other, focused, focused_enabled)
+    } else {
+      (focused, other, other_enabled)
+    };
+
+    (OpacityValue(from).to_alpha() != OpacityValue(to).to_alpha())
+      .then_some(Self {
+        from,
+        to,
+        clear_when_done: !target_enabled,
+      })
+  }
+
+  /// Computes the clamped opacity at `eased` progress for either fade
+  /// direction (`from < to` or `from > to`).
+  fn opacity_at(&self, eased: f32) -> f32 {
+    let (lo, hi) = if self.from <= self.to {
+      (self.from, self.to)
+    } else {
+      (self.to, self.from)
+    };
+
+    interpolate_f32(self.from, self.to, eased).clamp(lo, hi)
+  }
+
+  /// Draws a pre-quantized alpha byte.
+  fn draw_alpha(
+    &self,
+    native: &NativeWindow,
+    alpha: u8,
+  ) -> anyhow::Result<()> {
+    native.set_transparency(&OpacityValue::from_alpha(alpha))?;
     Ok(())
   }
 
@@ -207,13 +325,10 @@ impl GlowEffect {
     }
   }
 
-  /// Draws the frame for the eased progress.
-  fn draw(&self, native: &NativeWindow, eased: f32) -> anyhow::Result<()> {
+  /// Computes the border color at `eased` progress.
+  fn color_at(&self, eased: f32) -> Color {
     let to = self.to.as_ref().unwrap_or(&NEUTRAL_BORDER);
-    let color = interpolate_color(&self.from, to, eased);
-
-    native.set_border_color(Some(&color))?;
-    Ok(())
+    interpolate_color(&self.from, to, eased)
   }
 
   /// Sets the window's final border color.
@@ -228,7 +343,7 @@ mod tests {
   use wm_common::{WindowEffectsConfig, WindowFocusAnimationConfig};
   use wm_platform::OpacityValue;
 
-  use super::FadeEffect;
+  use super::{has_transparency_focus_delta, FadeEffect};
 
   fn fade(
     effects: &WindowEffectsConfig,
@@ -279,5 +394,103 @@ mod tests {
     effects.focused_window.transparency.opacity = OpacityValue(0.5);
 
     assert_eq!(fade(&effects, false), None);
+  }
+
+  #[test]
+  fn has_transparency_focus_delta_checks_alpha_difference() {
+    let mut effects = WindowEffectsConfig::default();
+    assert!(!has_transparency_focus_delta(&effects));
+
+    effects.focused_window.transparency.enabled = true;
+    effects.focused_window.transparency.opacity = OpacityValue(0.99);
+    effects.other_windows.transparency.enabled = true;
+    effects.other_windows.transparency.opacity = OpacityValue(0.97);
+    assert!(has_transparency_focus_delta(&effects));
+
+    effects.focused_window.transparency.opacity = OpacityValue(0.97);
+    assert!(!has_transparency_focus_delta(&effects));
+  }
+
+  #[test]
+  fn for_focus_transition_builds_symmetric_fade_in_and_out() {
+    let mut effects = WindowEffectsConfig::default();
+    effects.focused_window.transparency.enabled = true;
+    effects.focused_window.transparency.opacity = OpacityValue(0.99);
+    effects.other_windows.transparency.enabled = true;
+    effects.other_windows.transparency.opacity = OpacityValue(0.97);
+
+    assert_eq!(
+      FadeEffect::for_focus_transition(&effects, true),
+      Some(FadeEffect {
+        from: 0.97,
+        to: 0.99,
+        clear_when_done: false,
+      })
+    );
+    assert_eq!(
+      FadeEffect::for_focus_transition(&effects, false),
+      Some(FadeEffect {
+        from: 0.99,
+        to: 0.97,
+        clear_when_done: false,
+      })
+    );
+
+    effects.other_windows.transparency.enabled = false;
+    assert_eq!(
+      FadeEffect::for_focus_transition(&effects, false),
+      Some(FadeEffect {
+        from: 0.99,
+        to: 1.0,
+        clear_when_done: true,
+      })
+    );
+  }
+
+  #[test]
+  fn fade_effect_clamps_opacity_in_both_directions() {
+    let fade_in = FadeEffect {
+      from: 0.97,
+      to: 0.99,
+      clear_when_done: false,
+    };
+    assert!((fade_in.opacity_at(-0.2) - 0.97).abs() < 1e-6);
+    assert!((fade_in.opacity_at(0.0) - 0.97).abs() < 1e-6);
+    assert!((fade_in.opacity_at(0.5) - 0.98).abs() < 1e-6);
+    assert!((fade_in.opacity_at(1.0) - 0.99).abs() < 1e-6);
+    assert!((fade_in.opacity_at(1.2) - 0.99).abs() < 1e-6);
+
+    let fade_out = FadeEffect {
+      from: 0.99,
+      to: 0.97,
+      clear_when_done: false,
+    };
+    assert!((fade_out.opacity_at(-0.2) - 0.99).abs() < 1e-6);
+    assert!((fade_out.opacity_at(0.0) - 0.99).abs() < 1e-6);
+    assert!((fade_out.opacity_at(0.5) - 0.98).abs() < 1e-6);
+    assert!((fade_out.opacity_at(1.0) - 0.97).abs() < 1e-6);
+    assert!((fade_out.opacity_at(1.2) - 0.97).abs() < 1e-6);
+  }
+
+  #[test]
+  fn fade_effect_deduplicates_to_distinct_alpha_bytes() {
+    let fade_in = FadeEffect {
+      from: 0.97,
+      to: 0.99,
+      clear_when_done: false,
+    };
+
+    let mut distinct = Vec::new();
+    for step in 0..=100u8 {
+      let eased = f32::from(step) / 100.0;
+      let alpha = OpacityValue(fade_in.opacity_at(eased)).to_alpha();
+      if distinct.last().copied() != Some(alpha) {
+        distinct.push(alpha);
+      }
+    }
+
+    assert_eq!(distinct.len(), 6);
+    assert_eq!(distinct.first().copied(), Some(247));
+    assert_eq!(distinct.last().copied(), Some(252));
   }
 }

@@ -791,6 +791,9 @@ impl WindowManager {
     config: &mut UserConfig,
     ipc_server: &mut IpcServer,
   ) {
+    // Stop all active animations and restore any proxy-hidden windows
+    // before shutdown commands run.
+    self.state.animations.cancel_all();
     self.state.emit_event(WmEvent::ApplicationExiting);
 
     // Ensure that the WM is unpaused, otherwise, shutdown commands won't
