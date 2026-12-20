@@ -37,6 +37,32 @@ pub fn handle_window_moved_or_resized(
   let found_window = state.window_from_native(native_window);
 
   if let Some(window) = found_window {
+    // Ignore events caused by the window's own move animation before
+    // querying DWM frame bounds or cloning `NativeWindowProperties`. Its
+    // in-between frames would otherwise be mistaken for the window being
+    // moved by the user or the app (e.g. a fullscreen window that's still
+    // growing would be restored from fullscreen). A window that got
+    // maximized or restored meanwhile wasn't moved by the animation, so
+    // the animation is stopped and the event handled.
+    let mut anim_checked_is_maximized = None;
+    if !is_interactive_start
+      && window.active_drag().is_none()
+      && state
+        .animations
+        .is_animating(window.native().id(), AnimationKind::Move)
+    {
+      let old_is_maximized = window.native_properties().is_maximized;
+      let is_maximized = try_warn!(window.native().is_maximized());
+      if old_is_maximized == is_maximized {
+        return Ok(());
+      }
+
+      state
+        .animations
+        .cancel(window.native().id(), AnimationKind::Move);
+      anim_checked_is_maximized = Some((old_is_maximized, is_maximized));
+    }
+
     let old_frame_position = window.native_properties().frame;
     let frame_position = try_warn!(window.native().frame());
 
@@ -74,28 +100,15 @@ pub fn handle_window_moved_or_resized(
       return update_drag_state(&window, &frame_position, state, config);
     }
 
-    let old_is_maximized = window.native_properties().is_maximized;
-    let is_maximized = try_warn!(window.native().is_maximized());
-
-    // Ignore events caused by the window's own move animation. Its
-    // in-between frames would otherwise be mistaken for the window being
-    // moved by the user or the app (e.g. a fullscreen window that's still
-    // growing would be restored from fullscreen). A window that got
-    // maximized or restored meanwhile wasn't moved by the animation, so
-    // the animation is stopped and the event handled.
-    if !is_interactive_start
-      && state
-        .animations
-        .is_animating(window.native().id(), AnimationKind::Move)
-    {
-      if old_is_maximized == is_maximized {
-        return Ok(());
-      }
-
-      state
-        .animations
-        .cancel(window.native().id(), AnimationKind::Move);
-    }
+    let (old_is_maximized, is_maximized) =
+      if let Some(pair) = anim_checked_is_maximized {
+        pair
+      } else {
+        (
+          window.native_properties().is_maximized,
+          try_warn!(window.native().is_maximized()),
+        )
+      };
 
     // Ignore duplicate move/resize events. Window position changes can
     // trigger multiple events. For example, restoring from maximized can
