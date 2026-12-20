@@ -7,10 +7,11 @@ use windows::{
     Graphics::Dwm::{
       DwmFlush, DwmGetWindowAttribute, DwmQueryThumbnailSourceSize,
       DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
-      DwmUpdateThumbnailProperties, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-      DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-      DWMWCP_ROUND, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
-      DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
+      DwmUpdateThumbnailProperties, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
+      DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+      DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+      DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+      DWM_TNP_VISIBLE,
     },
     System::{
       LibraryLoader::GetModuleHandleW,
@@ -27,8 +28,8 @@ use windows::{
       LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, MSG,
       PM_REMOVE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOREDRAW,
       SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-      SW_HIDE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-      WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+      SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_LAYERED,
+      WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
     },
   },
 };
@@ -181,6 +182,20 @@ fn hide_tacky_border(src_hwnd: HWND) -> Option<(HWND, u8)> {
   Some((tb_hwnd, orig_alpha))
 }
 
+fn set_overlay_cloaked(overlay: HWND, cloaked: bool) -> bool {
+  let val = BOOL(i32::from(cloaked));
+  #[allow(clippy::cast_possible_truncation)]
+  unsafe {
+    DwmSetWindowAttribute(
+      overlay,
+      DWMWA_CLOAK,
+      std::ptr::from_ref(&val).cast(),
+      size_of::<BOOL>() as u32,
+    )
+  }
+  .is_ok()
+}
+
 fn query_immersive_dark_mode(hwnd: HWND) -> bool {
   let mut dark = BOOL(0);
   #[allow(clippy::cast_possible_truncation)]
@@ -222,6 +237,12 @@ fn set_overlay_border_color(overlay: HWND, color: Option<&Color>) {
   }
 }
 
+#[derive(Debug)]
+struct PooledOverlay {
+  hwnd: HWND,
+  cloak_managed: bool,
+}
+
 /// Active DWM thumbnail proxy overlay handle.
 ///
 /// Must be updated and released only on the [`DwmProxyPool`] thread that
@@ -229,6 +250,7 @@ fn set_overlay_border_color(overlay: HWND, color: Option<&Color>) {
 #[derive(Debug)]
 pub struct DwmProxyHandle {
   overlay: HWND,
+  cloak_managed: bool,
   thumb: isize,
   src_hwnd: HWND,
   tacky_border: Option<(HWND, u8)>,
@@ -260,7 +282,7 @@ impl DwmProxyHandle {
 #[derive(Default)]
 pub struct DwmProxyPool {
   class_registered: bool,
-  free_overlays: Vec<HWND>,
+  free_overlays: Vec<PooledOverlay>,
 }
 
 impl DwmProxyPool {
@@ -299,10 +321,12 @@ impl DwmProxyPool {
       return None;
     }
 
-    let overlay = match self.free_overlays.pop() {
-      Some(hwnd) => hwnd,
+    let pooled = match self.free_overlays.pop() {
+      Some(overlay) => overlay,
       None => self.create_overlay()?,
     };
+    let overlay = pooled.hwnd;
+    let cloak_managed = pooled.cloak_managed;
 
     let src_hwnd = src.inner.hwnd();
     let thumb = unsafe { DwmRegisterThumbnail(overlay, src_hwnd) }.ok()?;
@@ -312,7 +336,7 @@ impl DwmProxyPool {
       unsafe {
         let _ = DwmUnregisterThumbnail(thumb);
       }
-      self.recycle_overlay(overlay);
+      self.recycle_overlay(pooled);
       return None;
     }
 
@@ -322,6 +346,13 @@ impl DwmProxyPool {
     let width = visible_rect.width().max(1);
     let height = visible_rect.height().max(1);
     let z_order = if top_most { HWND_TOPMOST } else { HWND_TOP };
+    let mut pos_flags = SWP_NOACTIVATE
+      | SWP_NOSENDCHANGING
+      | SWP_NOOWNERZORDER
+      | SWP_NOREDRAW;
+    if !cloak_managed {
+      pos_flags |= SWP_SHOWWINDOW;
+    }
 
     let pos_ok = unsafe {
       SetWindowPos(
@@ -331,11 +362,7 @@ impl DwmProxyPool {
         visible_rect.y(),
         width,
         height,
-        SWP_NOACTIVATE
-          | SWP_SHOWWINDOW
-          | SWP_NOSENDCHANGING
-          | SWP_NOOWNERZORDER
-          | SWP_NOREDRAW,
+        pos_flags,
       )
     }
     .is_ok();
@@ -345,7 +372,7 @@ impl DwmProxyPool {
       unsafe {
         let _ = DwmUnregisterThumbnail(thumb);
       }
-      self.recycle_overlay(overlay);
+      self.recycle_overlay(pooled);
       return None;
     }
 
@@ -368,16 +395,27 @@ impl DwmProxyPool {
       set_overlay_border_color(overlay, None);
       unsafe {
         let _ = DwmUnregisterThumbnail(thumb);
-        let _ = ShowWindow(overlay, SW_HIDE);
       }
-      self.recycle_overlay(overlay);
+      if cloak_managed {
+        let _ = set_overlay_cloaked(overlay, true);
+      } else {
+        unsafe {
+          let _ = ShowWindow(overlay, SW_HIDE);
+        }
+      }
+      self.recycle_overlay(pooled);
       return None;
+    }
+
+    if cloak_managed {
+      let _ = set_overlay_cloaked(overlay, false);
     }
 
     let tacky_border = hide_tacky_border(src_hwnd);
 
     Some(DwmProxyHandle {
       overlay,
+      cloak_managed,
       thumb,
       src_hwnd,
       tacky_border,
@@ -467,8 +505,8 @@ impl DwmProxyPool {
   }
 
   /// Restores any hidden `tacky-borders` overlay, unregisters the
-  /// thumbnail, hides the overlay window, and returns it to the pool (or
-  /// destroys it if the pool is full).
+  /// thumbnail, hides/cloaks the overlay window, and returns it to the
+  /// pool (or destroys it if the pool is full).
   pub fn release(&mut self, handle: DwmProxyHandle) {
     if let Some((tb_hwnd, orig_alpha)) = handle.tacky_border {
       let _ = unsafe {
@@ -476,11 +514,20 @@ impl DwmProxyPool {
       };
     }
     set_overlay_border_color(handle.overlay, None);
+    if handle.cloak_managed {
+      let _ = set_overlay_cloaked(handle.overlay, true);
+    } else {
+      unsafe {
+        let _ = ShowWindow(handle.overlay, SW_HIDE);
+      }
+    }
     unsafe {
       let _ = DwmUnregisterThumbnail(handle.thumb);
-      let _ = ShowWindow(handle.overlay, SW_HIDE);
     }
-    self.recycle_overlay(handle.overlay);
+    self.recycle_overlay(PooledOverlay {
+      hwnd: handle.overlay,
+      cloak_managed: handle.cloak_managed,
+    });
   }
 
   fn ensure_class_registered(&mut self) -> bool {
@@ -511,7 +558,7 @@ impl DwmProxyPool {
     true
   }
 
-  fn create_overlay(&self) -> Option<HWND> {
+  fn create_overlay(&self) -> Option<PooledOverlay> {
     let hinstance = unsafe { GetModuleHandleW(None) }.ok()?;
     let hwnd = unsafe {
       CreateWindowExW(
@@ -545,15 +592,25 @@ impl DwmProxyPool {
       );
     }
 
-    Some(hwnd)
+    let cloak_managed = set_overlay_cloaked(hwnd, true);
+    if cloak_managed {
+      unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+      }
+    }
+
+    Some(PooledOverlay {
+      hwnd,
+      cloak_managed,
+    })
   }
 
-  fn recycle_overlay(&mut self, overlay: HWND) {
+  fn recycle_overlay(&mut self, overlay: PooledOverlay) {
     if self.free_overlays.len() < MAX_POOLED_OVERLAYS {
       self.free_overlays.push(overlay);
     } else {
       unsafe {
-        let _ = DestroyWindow(overlay);
+        let _ = DestroyWindow(overlay.hwnd);
       }
     }
   }
@@ -563,7 +620,7 @@ impl Drop for DwmProxyPool {
   fn drop(&mut self) {
     for overlay in self.free_overlays.drain(..) {
       unsafe {
-        let _ = DestroyWindow(overlay);
+        let _ = DestroyWindow(overlay.hwnd);
       }
     }
   }
