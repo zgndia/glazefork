@@ -17,7 +17,7 @@ use crate::{
   },
   events::handle_window_moved_or_resized_end,
   models::{Monitor, NonTilingWindow, WindowContainer},
-  traits::{CommonGetters, WindowGetters},
+  traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -53,7 +53,19 @@ pub fn handle_window_moved_or_resized(
     {
       let old_is_maximized = window.native_properties().is_maximized;
       let is_maximized = try_warn!(window.native().is_maximized());
-      if old_is_maximized == is_maximized {
+      #[cfg(target_os = "windows")]
+      let became_borderless_fs = state
+        .nearest_monitor(&window.native())
+        .and_then(|m| m.to_rect().ok())
+        .is_some_and(|mr| {
+          crate::commands::general::is_native_borderless_fullscreen(
+            &window.native(),
+            &mr,
+          )
+        });
+      #[cfg(not(target_os = "windows"))]
+      let became_borderless_fs = false;
+      if old_is_maximized == is_maximized && !became_borderless_fs {
         return Ok(());
       }
 

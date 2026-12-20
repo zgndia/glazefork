@@ -802,6 +802,21 @@ fn reposition_window(
   animations: &mut WindowAnimations,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  #[cfg(target_os = "windows")]
+  if is_visible
+    && matches!(
+      window.state(),
+      WindowState::Fullscreen(ref fs) if !fs.maximized
+    )
+  {
+    let fresh_shadows = window.native().shadow_borders().ok();
+    if let Some(shadow_borders) = fresh_shadows {
+      window.update_native_properties(|properties| {
+        properties.shadow_borders = shadow_borders;
+      });
+    }
+  }
+
   let rect = window
     .to_rect()?
     .apply_delta(&window.total_border_delta()?, None);
@@ -1000,24 +1015,33 @@ fn reposition_window(
           )?;
         }
         _ => {
-          // Leave borderless fullscreen windows completely untouched so
-          // GlazeWM never moves or resizes them.
-          let is_managed_borderless_fs = !should_restore
-            && matches!(
-              window.state(),
-              WindowState::Fullscreen(ref fs) if !fs.maximized
-            )
-            && window
-              .monitor()
-              .and_then(|m| m.to_rect().ok())
-              .is_some_and(|mr| {
-                is_native_borderless_fullscreen(&window.native(), &mr)
-              });
+          // Leave borderless fullscreen windows untouched only when their
+          // outer frame already matches the monitor bounds exactly; if
+          // undersized by 1-5px, snap them directly without animating.
+          let monitor_rect =
+            window.monitor().and_then(|m| m.to_rect().ok());
+          let current_outer = window.native().frame_with_shadows().ok();
+          let is_non_maximized_fs = matches!(
+            window.state(),
+            WindowState::Fullscreen(ref fs) if !fs.maximized
+          );
+          let is_borderless_fs = monitor_rect.as_ref().is_some_and(|mr| {
+            is_native_borderless_fullscreen(&window.native(), mr)
+          });
+          let outer_matches_monitor =
+            current_outer.is_some() && current_outer == monitor_rect;
+          let is_managed_borderless_fs = should_skip_borderless_reposition(
+            is_non_maximized_fs,
+            should_restore,
+            is_borderless_fs,
+            outer_matches_monitor,
+          );
 
           if is_managed_borderless_fs {
             window.set_has_pending_initial_placement(false);
           } else {
-            let current_outer = window.native().frame_with_shadows().ok();
+            let suppress_animations = suppress_animations
+              || (is_non_maximized_fs && is_borderless_fs);
             let frame_unchanged = current_outer.as_ref() == Some(&rect);
             let hide_title_bar_enabled = config
               .value
@@ -1318,6 +1342,20 @@ fn should_send_frame_changed(
   hide_title_bar_enabled: bool,
 ) -> bool {
   !frame_unchanged || should_restore || hide_title_bar_enabled
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::fn_params_excessive_bools)]
+fn should_skip_borderless_reposition(
+  is_non_maximized_fs: bool,
+  should_restore: bool,
+  is_borderless_fs: bool,
+  outer_matches_monitor: bool,
+) -> bool {
+  !should_restore
+    && is_non_maximized_fs
+    && is_borderless_fs
+    && outer_matches_monitor
 }
 
 /// Returns whether a move animation should use a GPU-composited DWM
@@ -2259,7 +2297,7 @@ fn apply_window_effects(
       && focused_corner == other_corner
       && window.display_state() == DisplayState::Shown;
     if !skip_unchanged_corner {
-      apply_corner_effect(window, effect_config);
+      apply_corner_effect(window, is_fs, effect_config);
     }
   }
 
@@ -2312,17 +2350,29 @@ fn apply_hide_title_bar_effect(
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_corner_style(
+  is_fullscreen_or_borderless: bool,
+  effect_config: &WindowEffectConfig,
+) -> CornerStyle {
+  if is_fullscreen_or_borderless {
+    CornerStyle::Square
+  } else if effect_config.corner_style.enabled {
+    effect_config.corner_style.style.clone()
+  } else {
+    CornerStyle::Default
+  }
+}
+
+#[cfg(target_os = "windows")]
 fn apply_corner_effect(
   window: &WindowContainer,
+  is_fullscreen_or_borderless: bool,
   effect_config: &WindowEffectConfig,
 ) {
-  let corner_style = if effect_config.corner_style.enabled {
-    &effect_config.corner_style.style
-  } else {
-    &CornerStyle::Default
-  };
+  let corner_style =
+    resolve_corner_style(is_fullscreen_or_borderless, effect_config);
 
-  _ = window.native().set_corner_style(corner_style);
+  _ = window.native().set_corner_style(&corner_style);
 }
 
 /// Returns whether a window outer frame and style match a borderless
@@ -2655,17 +2705,18 @@ mod tests {
     FullscreenStateConfig, GapsConfig, MoveAnimationConfig, WindowState,
   };
   use wm_platform::{
-    LengthValue, Rect, RectDelta, WindowId, WindowZOrder,
+    CornerStyle, LengthValue, Rect, RectDelta, WindowId, WindowZOrder,
   };
 
   use super::{
     accordion_slide_order, accordion_slide_step,
     is_borderless_fullscreen_frame, is_window_leaving_fullscreen,
     outer_to_visible_rect, plan_initial_placement_animation,
-    plan_move_animation, resolve_proxy_border_color,
+    plan_move_animation, resolve_corner_style, resolve_proxy_border_color,
     resolve_transparency_action, should_animate_transparency_transition,
     should_send_frame_changed, should_settle_initial_placement,
-    should_skip_transparency, should_use_proxy_move, stacked_z_orders,
+    should_skip_borderless_reposition, should_skip_transparency,
+    should_use_proxy_move, stacked_z_orders,
     workspace_has_active_fullscreen, workspace_has_fullscreen,
     TransparencyAction,
   };
@@ -3425,5 +3476,36 @@ mod tests {
       .non_tiling_windows(vec![hidden_fs_max])
       .call();
     assert!(workspace_has_fullscreen(&ws_fs_max));
+  }
+
+  #[test]
+  fn uses_square_corners_for_fullscreen_and_borderless_windows() {
+    let temp_config = std::env::temp_dir().join(format!(
+      "glazewm-test-corners-{}.yaml",
+      uuid::Uuid::new_v4()
+    ));
+    let mut config =
+      UserConfig::new(Some(temp_config.clone())).expect("default config");
+    let _ = std::fs::remove_file(temp_config);
+
+    let focused = &mut config.value.window_effects.focused_window;
+    focused.corner_style.enabled = true;
+    focused.corner_style.style = CornerStyle::Rounded;
+
+    assert_eq!(resolve_corner_style(true, focused), CornerStyle::Square);
+    assert_eq!(resolve_corner_style(false, focused), CornerStyle::Rounded);
+
+    focused.corner_style.enabled = false;
+    assert_eq!(resolve_corner_style(true, focused), CornerStyle::Square);
+    assert_eq!(resolve_corner_style(false, focused), CornerStyle::Default);
+  }
+
+  #[test]
+  fn skips_borderless_reposition_only_when_outer_frame_matches_monitor() {
+    assert!(should_skip_borderless_reposition(true, false, true, true));
+    assert!(!should_skip_borderless_reposition(true, false, true, false));
+    assert!(!should_skip_borderless_reposition(true, true, true, true));
+    assert!(!should_skip_borderless_reposition(false, false, true, true));
+    assert!(!should_skip_borderless_reposition(true, false, false, true));
   }
 }
