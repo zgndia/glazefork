@@ -30,6 +30,11 @@ pub use models::*;
 pub use mouse_listener::*;
 pub use native_window::*;
 pub use platform_event::*;
+#[cfg(target_os = "windows")]
+pub use platform_impl::{
+  dwm_flush, has_tacky_borders, set_current_thread_high_priority,
+  DwmProxyHandle, DwmProxyPool,
+};
 pub use single_instance::*;
 pub use thread_bound::*;
 pub use window_listener::*;
@@ -37,8 +42,8 @@ pub use window_listener::*;
 #[cfg(target_os = "windows")]
 pub use windows::Win32::UI::WindowsAndMessaging::{
   SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-  SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSENDCHANGING,
-  SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION,
-  WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-  WS_MAXIMIZEBOX,
+  SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+  SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE,
+  WINDOW_STYLE, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+  WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };

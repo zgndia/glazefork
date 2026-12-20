@@ -6,6 +6,11 @@ mod platform;
 mod platform;
 
 pub(crate) use platform::*;
+#[cfg(target_os = "windows")]
+pub use platform::{
+  dwm_flush, has_tacky_borders, set_current_thread_high_priority,
+  DwmProxyHandle, DwmProxyPool,
+};
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos"),))]
 compile_error!("The platform you're compiling for is not supported.");

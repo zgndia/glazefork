@@ -1,6 +1,7 @@
 pub(crate) mod com;
 mod display;
 mod display_listener;
+mod dwm_proxy;
 mod event_loop;
 mod keyboard_hook;
 mod mouse_listener;
@@ -10,6 +11,7 @@ mod window_listener;
 
 pub(crate) use display::*;
 pub(crate) use display_listener::*;
+pub use dwm_proxy::*;
 pub(crate) use event_loop::*;
 pub(crate) use keyboard_hook::*;
 pub(crate) use mouse_listener::*;
