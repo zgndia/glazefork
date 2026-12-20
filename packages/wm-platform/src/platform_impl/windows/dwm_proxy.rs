@@ -20,16 +20,18 @@ use windows::{
       },
     },
     UI::WindowsAndMessaging::{
-      CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+      BeginDeferWindowPos, CreateWindowExW, DefWindowProcW,
+      DeferWindowPos, DestroyWindow, DispatchMessageW, EndDeferWindowPos,
       FindWindowExW, GetLayeredWindowAttributes, GetWindowLongPtrW,
       GetWindowTextW, PeekMessageW, RegisterClassW,
       SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
       TranslateMessage, GWL_EXSTYLE, HWND_TOP, HWND_TOPMOST,
       LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, MSG,
-      PM_REMOVE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOREDRAW,
-      SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-      SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_LAYERED,
-      WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+      PM_REMOVE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+      SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+      SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW,
+      WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+      WS_EX_TRANSPARENT, WS_POPUP,
     },
   },
 };
@@ -37,6 +39,8 @@ use windows::{
 use crate::{Color, NativeWindow, Rect};
 
 const MAX_POOLED_OVERLAYS: usize = 8;
+const MAX_TACKY_BORDER_RETRIES: u8 = 3;
+const TACKY_BORDER_RETRY_INTERVAL: u8 = 8;
 const PROXY_CLASS_NAME: PCWSTR = w!("GlazeWM_AnimProxy");
 const TACKY_BORDER_CLASS_NAME: PCWSTR = w!("border");
 
@@ -68,6 +72,19 @@ pub fn has_tacky_borders() -> bool {
 
 fn color_key(color: &Color) -> (u8, u8, u8, u8) {
   (color.r, color.g, color.b, color.a)
+}
+
+/// Multiplies the thumbnail's base window opacity by the overlay fade
+/// alpha so `DwmRegisterThumbnail` can fade without `WS_EX_LAYERED`.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn effective_thumbnail_opacity(
+  thumb_opacity: u8,
+  overlay_alpha: u8,
+) -> u8 {
+  let scaled =
+    (u16::from(thumb_opacity) * u16::from(overlay_alpha) + 127) / 255;
+  scaled as u8
 }
 
 fn format_tacky_suffix(src_hwnd: isize, buf: &mut [u8; 32]) -> &[u8] {
@@ -243,6 +260,16 @@ struct PooledOverlay {
   cloak_managed: bool,
 }
 
+#[derive(Debug)]
+struct PendingOverlayPos {
+  overlay: HWND,
+  x: i32,
+  y: i32,
+  width: i32,
+  height: i32,
+  flags: SET_WINDOW_POS_FLAGS,
+}
+
 /// Active DWM thumbnail proxy overlay handle.
 ///
 /// Must be updated and released only on the [`DwmProxyPool`] thread that
@@ -253,7 +280,10 @@ pub struct DwmProxyHandle {
   cloak_managed: bool,
   thumb: isize,
   src_hwnd: HWND,
+  manage_tacky_border: bool,
   tacky_border: Option<(HWND, u8)>,
+  tacky_border_retries: u8,
+  tacky_border_cooldown: u8,
   last_rect: Rect,
   last_opacity: u8,
   last_border_color: Option<(u8, u8, u8, u8)>,
@@ -283,6 +313,7 @@ impl DwmProxyHandle {
 pub struct DwmProxyPool {
   class_registered: bool,
   free_overlays: Vec<PooledOverlay>,
+  pending_moves: Vec<PendingOverlayPos>,
 }
 
 impl DwmProxyPool {
@@ -309,13 +340,16 @@ impl DwmProxyPool {
 
   /// Acquires a pooled overlay window and binds a live DWM thumbnail for
   /// `src` at `visible_rect`.
+  #[allow(clippy::too_many_arguments)]
   pub fn acquire(
     &mut self,
     src: &NativeWindow,
     visible_rect: &Rect,
     opacity: u8,
+    overlay_alpha: u8,
     border_color: Option<&Color>,
     top_most: bool,
+    manage_tacky_border: bool,
   ) -> Option<DwmProxyHandle> {
     if !self.ensure_class_registered() {
       return None;
@@ -340,6 +374,8 @@ impl DwmProxyPool {
       return None;
     }
 
+    let effective_opacity =
+      effective_thumbnail_opacity(opacity, overlay_alpha);
     set_overlay_dark_mode(overlay, query_immersive_dark_mode(src_hwnd));
     set_overlay_border_color(overlay, border_color);
 
@@ -384,7 +420,7 @@ impl DwmProxyPool {
         right: width,
         bottom: height,
       },
-      opacity,
+      opacity: effective_opacity,
       fVisible: BOOL(1),
       ..Default::default()
     };
@@ -411,33 +447,60 @@ impl DwmProxyPool {
       let _ = set_overlay_cloaked(overlay, false);
     }
 
-    let tacky_border = hide_tacky_border(src_hwnd);
+    let tacky_border = manage_tacky_border
+      .then(|| hide_tacky_border(src_hwnd))
+      .flatten();
+    let tacky_border_retries = if manage_tacky_border
+      && tacky_border.is_none()
+      && has_tacky_borders()
+    {
+      0
+    } else {
+      MAX_TACKY_BORDER_RETRIES
+    };
 
     Some(DwmProxyHandle {
       overlay,
       cloak_managed,
       thumb,
       src_hwnd,
+      manage_tacky_border,
       tacky_border,
+      tacky_border_retries,
+      tacky_border_cooldown: TACKY_BORDER_RETRY_INTERVAL,
       last_rect: visible_rect.clone(),
-      last_opacity: opacity,
+      last_opacity: effective_opacity,
       last_border_color: border_color.map(color_key),
     })
   }
 
   /// Updates an active proxy overlay's screen bounds, thumbnail opacity,
   /// and hardware DWM border color, skipping no-op updates.
+  ///
+  /// Position updates are queued and flushed atomically by
+  /// [`Self::commit_updates`].
   pub fn update(
     &mut self,
     handle: &mut DwmProxyHandle,
     visible_rect: &Rect,
     opacity: u8,
+    overlay_alpha: u8,
     border_color: Option<&Color>,
   ) {
     // Lazily catch `tacky-borders` overlays created after acquire
-    // (e.g. `initialize_delay` on newly spawned windows).
-    if handle.tacky_border.is_none() {
-      handle.tacky_border = hide_tacky_border(handle.src_hwnd);
+    // (e.g. `initialize_delay` on newly spawned windows) with bounded,
+    // throttled retries instead of scanning every vblank.
+    if handle.manage_tacky_border
+      && handle.tacky_border.is_none()
+      && handle.tacky_border_retries < MAX_TACKY_BORDER_RETRIES
+    {
+      if handle.tacky_border_cooldown == 0 {
+        handle.tacky_border_retries += 1;
+        handle.tacky_border_cooldown = TACKY_BORDER_RETRY_INTERVAL;
+        handle.tacky_border = hide_tacky_border(handle.src_hwnd);
+      } else {
+        handle.tacky_border_cooldown -= 1;
+      }
     }
 
     let next_border_key = border_color.map(color_key);
@@ -446,8 +509,12 @@ impl DwmProxyPool {
       handle.last_border_color = next_border_key;
     }
 
-    if visible_rect == &handle.last_rect && opacity == handle.last_opacity
-    {
+    let effective_opacity =
+      effective_thumbnail_opacity(opacity, overlay_alpha);
+    let rect_changed = visible_rect != &handle.last_rect;
+    let opacity_changed = effective_opacity != handle.last_opacity;
+
+    if !rect_changed && !opacity_changed {
       return;
     }
 
@@ -455,9 +522,8 @@ impl DwmProxyPool {
     let height = visible_rect.height().max(1);
     let size_changed = width != handle.last_rect.width().max(1)
       || height != handle.last_rect.height().max(1);
-    let opacity_changed = opacity != handle.last_opacity;
 
-    if visible_rect != &handle.last_rect {
+    if rect_changed {
       let mut flags = SWP_NOACTIVATE
         | SWP_NOZORDER
         | SWP_NOSENDCHANGING
@@ -467,31 +533,34 @@ impl DwmProxyPool {
         flags |= SWP_NOSIZE;
       }
 
-      let _ = unsafe {
-        SetWindowPos(
-          handle.overlay,
-          HWND(0),
-          visible_rect.x(),
-          visible_rect.y(),
-          width,
-          height,
-          flags,
-        )
-      };
+      self.pending_moves.push(PendingOverlayPos {
+        overlay: handle.overlay,
+        x: visible_rect.x(),
+        y: visible_rect.y(),
+        width,
+        height,
+        flags,
+      });
     }
 
     if size_changed || opacity_changed {
+      let mut dw_flags = DWM_TNP_VISIBLE;
+      if size_changed {
+        dw_flags |= DWM_TNP_RECTDESTINATION;
+      }
+      if opacity_changed {
+        dw_flags |= DWM_TNP_OPACITY;
+      }
+
       let props = DWM_THUMBNAIL_PROPERTIES {
-        dwFlags: DWM_TNP_RECTDESTINATION
-          | DWM_TNP_OPACITY
-          | DWM_TNP_VISIBLE,
+        dwFlags: dw_flags,
         rcDestination: RECT {
           left: 0,
           top: 0,
           right: width,
           bottom: height,
         },
-        opacity,
+        opacity: effective_opacity,
         fVisible: BOOL(1),
         ..Default::default()
       };
@@ -500,8 +569,85 @@ impl DwmProxyPool {
         DwmUpdateThumbnailProperties(handle.thumb, &raw const props)
       };
     }
-    handle.last_rect = visible_rect.clone();
-    handle.last_opacity = opacity;
+
+    if rect_changed {
+      handle.last_rect = visible_rect.clone();
+    }
+    handle.last_opacity = effective_opacity;
+  }
+
+  /// Flushes all queued overlay position updates in a single atomic
+  /// `DeferWindowPos` batch when multiple overlays move on the same tick.
+  pub fn commit_updates(&mut self) {
+    match self.pending_moves.len() {
+      0 => {}
+      1 => {
+        if let Some(pos) = self.pending_moves.pop() {
+          unsafe {
+            let _ = SetWindowPos(
+              pos.overlay,
+              HWND(0),
+              pos.x,
+              pos.y,
+              pos.width,
+              pos.height,
+              pos.flags,
+            );
+          }
+        }
+      }
+      count => {
+        let mut batched = false;
+        #[allow(
+          clippy::cast_possible_truncation,
+          clippy::cast_possible_wrap
+        )]
+        if let Ok(mut hdwp) = unsafe { BeginDeferWindowPos(count as i32) }
+        {
+          batched = true;
+          for pos in &self.pending_moves {
+            if let Ok(next) = unsafe {
+              DeferWindowPos(
+                hdwp,
+                pos.overlay,
+                HWND(0),
+                pos.x,
+                pos.y,
+                pos.width,
+                pos.height,
+                pos.flags,
+              )
+            } {
+              hdwp = next;
+            } else {
+              batched = false;
+              break;
+            }
+          }
+          if batched {
+            let _ = unsafe { EndDeferWindowPos(hdwp) };
+          }
+        }
+
+        if !batched {
+          for pos in &self.pending_moves {
+            unsafe {
+              let _ = SetWindowPos(
+                pos.overlay,
+                HWND(0),
+                pos.x,
+                pos.y,
+                pos.width,
+                pos.height,
+                pos.flags,
+              );
+            }
+          }
+        }
+
+        self.pending_moves.clear();
+      }
+    }
   }
 
   /// Restores any hidden `tacky-borders` overlay, unregisters the
@@ -638,9 +784,19 @@ extern "system" fn proxy_wnd_proc(
 #[cfg(test)]
 mod tests {
   use super::{
-    format_tacky_suffix, matches_tacky_border_title,
-    matches_tacky_border_utf16,
+    effective_thumbnail_opacity, format_tacky_suffix,
+    matches_tacky_border_title, matches_tacky_border_utf16,
   };
+
+  #[test]
+  fn effective_thumbnail_opacity_scales_and_rounds() {
+    assert_eq!(effective_thumbnail_opacity(255, 255), 255);
+    assert_eq!(effective_thumbnail_opacity(255, 0), 0);
+    assert_eq!(effective_thumbnail_opacity(0, 255), 0);
+    assert_eq!(effective_thumbnail_opacity(200, 255), 200);
+    assert_eq!(effective_thumbnail_opacity(255, 128), 128);
+    assert_eq!(effective_thumbnail_opacity(252, 128), 126);
+  }
 
   #[test]
   fn matches_tacky_border_utf16_without_allocation() {

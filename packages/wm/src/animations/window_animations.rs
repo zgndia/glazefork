@@ -183,13 +183,22 @@ impl RunningAnimation {
 
 #[cfg(target_os = "windows")]
 enum DriverCommand {
+  PushEntry {
+    token: u64,
+    entry: DriverEntry,
+  },
+  RemoveEntry {
+    token: u64,
+  },
   AcquireProxy {
     token: u64,
     src: NativeWindow,
     visible_rect: Rect,
     opacity: u8,
+    overlay_alpha: u8,
     border_color: Option<Color>,
     top_most: bool,
+    manage_tacky_border: bool,
     reply: SyncSender<bool>,
   },
   ReleaseProxy {
@@ -218,6 +227,7 @@ struct ProxyDriverEntry {
   native: NativeWindow,
   from_visible: Rect,
   to_visible: Rect,
+  last_visible: Rect,
   to_outer: Rect,
   started_at: Instant,
   move_duration: Duration,
@@ -251,7 +261,6 @@ impl DriverEntry {
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 struct DriverState {
-  entries: HashMap<u64, DriverEntry>,
   commands: VecDeque<DriverCommand>,
   shutdown: bool,
 }
@@ -280,14 +289,19 @@ impl DriverClient {
   fn push_entry(&self, token: u64, entry: DriverEntry) {
     let (mutex, cvar) = &*self.shared;
     let mut state = lock(mutex);
-    state.entries.insert(token, entry);
+    state
+      .commands
+      .push_back(DriverCommand::PushEntry { token, entry });
     cvar.notify_one();
   }
 
   fn remove_entry(&self, token: u64) {
-    let (mutex, _) = &*self.shared;
+    let (mutex, cvar) = &*self.shared;
     let mut state = lock(mutex);
-    state.entries.remove(&token);
+    state
+      .commands
+      .push_back(DriverCommand::RemoveEntry { token });
+    cvar.notify_one();
   }
 
   fn acquire_proxy_sync(&self, token: u64, spec: &ProxyMoveSpec) -> bool {
@@ -303,8 +317,10 @@ impl DriverClient {
         src: spec.native.clone(),
         visible_rect: spec.from_visible.clone(),
         opacity: spec.thumb_opacity,
+        overlay_alpha: u8::MAX,
         border_color: spec.border_color.clone(),
         top_most: spec.top_most,
+        manage_tacky_border: true,
         reply: tx,
       });
       cvar.notify_one();
@@ -360,7 +376,6 @@ impl Drop for DriverClient {
       let (mutex, cvar) = &*self.shared;
       let mut state = lock(mutex);
       state.shutdown = true;
-      state.entries.clear();
       cvar.notify_all();
     }
     if let Some(handle) = self.thread.take() {
@@ -401,61 +416,71 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
   let mut proxy_pool = DwmProxyPool::new();
   let mut proxy_handles: HashMap<u64, DwmProxyHandle> = HashMap::new();
   let mut proxy_natives: HashMap<u64, NativeWindow> = HashMap::new();
+  let mut local_entries: HashMap<u64, DriverEntry> = HashMap::new();
+  let mut local_commands: Vec<DriverCommand> = Vec::new();
+  let mut finished_tokens: Vec<u64> = Vec::new();
 
   let (mutex, cvar) = &*shared;
   let mut last_tick = Instant::now();
 
   loop {
-    let commands: Vec<DriverCommand>;
     let had_commands: bool;
     {
       let mut state = lock(mutex);
-      state
-        .entries
-        .retain(|_, entry| !entry.is_done_or_cancelled());
+      local_entries.retain(|_, entry| !entry.is_done_or_cancelled());
 
       while state.commands.is_empty()
-        && state.entries.is_empty()
+        && local_entries.is_empty()
         && !state.shutdown
       {
         state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
-        state
-          .entries
-          .retain(|_, entry| !entry.is_done_or_cancelled());
       }
 
       if state.shutdown && state.commands.is_empty() {
         break;
       }
 
-      commands = state.commands.drain(..).collect();
-      had_commands = !commands.is_empty();
+      local_commands.clear();
+      local_commands.extend(state.commands.drain(..));
+      had_commands = !local_commands.is_empty();
     }
 
     if had_commands {
       proxy_pool.pump_messages();
 
-      for command in commands {
+      for command in local_commands.drain(..) {
         match command {
+          DriverCommand::PushEntry { token, entry } => {
+            local_entries.insert(token, entry);
+          }
+          DriverCommand::RemoveEntry { token } => {
+            local_entries.remove(&token);
+          }
           DriverCommand::AcquireProxy {
             token,
             src,
             visible_rect,
             opacity,
+            overlay_alpha,
             border_color,
             top_most,
+            manage_tacky_border,
             reply,
           } => {
             let acquired = proxy_pool.acquire(
               &src,
               &visible_rect,
               opacity,
+              overlay_alpha,
               border_color.as_ref(),
               top_most,
+              manage_tacky_border,
             );
             let ok = if let Some(handle) = acquired {
               proxy_handles.insert(token, handle);
-              proxy_natives.insert(token, src);
+              if manage_tacky_border {
+                proxy_natives.insert(token, src);
+              }
               true
             } else {
               false
@@ -490,8 +515,10 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
         }
       }
 
-      let has_entries = !lock(mutex).entries.is_empty();
-      if !has_entries || last_tick.elapsed() < Duration::from_millis(5) {
+      local_entries.retain(|_, entry| !entry.is_done_or_cancelled());
+      if local_entries.is_empty()
+        || last_tick.elapsed() < Duration::from_millis(5)
+      {
         continue;
       }
       // Fall through without waiting for `DwmFlush()` so already-running
@@ -499,154 +526,59 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
       // is acquired.
     }
 
-    proxy_pool.pump_messages();
+    if !proxy_handles.is_empty() {
+      proxy_pool.pump_messages();
+    }
     if !had_commands && !dwm_flush() {
       thread::sleep(DWM_FLUSH_FALLBACK);
     }
 
     let now = Instant::now();
     last_tick = now;
+    finished_tokens.clear();
 
-    // Snapshot active entries under the outer lock, then release it
-    // before invoking any frame/finish callbacks or Win32 calls.
-    enum TickItem {
-      Steps {
-        token: u64,
-        steps: SharedSteps,
-        should_begin: bool,
-        progress: Option<f32>,
-        easing: AnimationEasing,
-        cancelled: Arc<AtomicBool>,
-        done: Arc<AtomicBool>,
-      },
-      Proxy {
-        token: u64,
-        native: NativeWindow,
-        from_visible: Rect,
-        to_visible: Rect,
-        to_outer: Rect,
-        elapsed: Duration,
-        move_duration: Duration,
-        total_duration: Duration,
-        easing: AnimationEasing,
-        current_visible: Arc<Mutex<Rect>>,
-        appearance: Arc<Mutex<ProxyAppearance>>,
-        proxy_active: Arc<AtomicBool>,
-        cancelled: Arc<AtomicBool>,
-        done: Arc<AtomicBool>,
-      },
-    }
-
-    let batch: Vec<TickItem> = {
-      let mut state = lock(mutex);
-      state
-        .entries
-        .retain(|_, entry| !entry.is_done_or_cancelled());
-
-      let mut items = Vec::with_capacity(state.entries.len());
-      for (&token, entry) in &mut state.entries {
-        match entry {
-          DriverEntry::Steps(s) => {
-            let elapsed_since_start =
-              now.saturating_duration_since(s.started_at);
-            if elapsed_since_start < s.delay {
-              continue;
-            }
-            let should_begin = !s.began;
+    for (&token, entry) in &mut local_entries {
+      match entry {
+        DriverEntry::Steps(s) => {
+          if s.cancelled.load(Ordering::Acquire) {
+            finished_tokens.push(token);
+            continue;
+          }
+          let elapsed_since_start =
+            now.saturating_duration_since(s.started_at);
+          if elapsed_since_start < s.delay {
+            continue;
+          }
+          if !s.began {
             s.began = true;
-            let active_elapsed =
-              elapsed_since_start.saturating_sub(s.delay);
-            let p = progress(active_elapsed, s.duration);
-            items.push(TickItem::Steps {
-              token,
-              steps: Arc::clone(&s.steps),
-              should_begin,
-              progress: Some(p),
-              easing: s.easing,
-              cancelled: Arc::clone(&s.cancelled),
-              done: Arc::clone(&s.done),
-            });
+            begin(&s.steps);
           }
-          DriverEntry::Proxy(p) => {
-            let elapsed = now.saturating_duration_since(p.started_at);
-            items.push(TickItem::Proxy {
-              token,
-              native: p.native.clone(),
-              from_visible: p.from_visible.clone(),
-              to_visible: p.to_visible.clone(),
-              to_outer: p.to_outer.clone(),
-              elapsed,
-              move_duration: p.move_duration,
-              total_duration: p.total_duration,
-              easing: p.easing,
-              current_visible: Arc::clone(&p.shared.current_visible),
-              appearance: Arc::clone(&p.shared.appearance),
-              proxy_active: Arc::clone(&p.shared.proxy_active),
-              cancelled: Arc::clone(&p.shared.cancelled),
-              done: Arc::clone(&p.shared.done),
-            });
+          let active_elapsed = elapsed_since_start.saturating_sub(s.delay);
+          let p = progress(active_elapsed, s.duration);
+          if !advance(&s.steps, p, s.easing) {
+            s.done.store(true, Ordering::Release);
+            finished_tokens.push(token);
           }
         }
-      }
-      items
-    };
-
-    let mut finished_tokens = Vec::new();
-
-    for item in batch {
-      match item {
-        TickItem::Steps {
-          token,
-          steps,
-          should_begin,
-          progress: maybe_progress,
-          easing,
-          cancelled,
-          done,
-        } => {
-          if cancelled.load(Ordering::Acquire) {
+        DriverEntry::Proxy(p) => {
+          if p.shared.cancelled.load(Ordering::Acquire) {
             finished_tokens.push(token);
             continue;
           }
-          if should_begin {
-            begin(&steps);
-          }
-          if let Some(p) = maybe_progress {
-            if !advance(&steps, p, easing) {
-              done.store(true, Ordering::Release);
-              finished_tokens.push(token);
+
+          let elapsed = now.saturating_duration_since(p.started_at);
+          if elapsed < p.move_duration {
+            let prog = progress(elapsed, p.move_duration);
+            let eased = p.easing.apply(prog);
+            let rect =
+              interpolate_rect(&p.from_visible, &p.to_visible, eased);
+            if rect != p.last_visible {
+              *lock(&p.shared.current_visible) = rect.clone();
+              p.last_visible = rect.clone();
             }
-          }
-        }
-        TickItem::Proxy {
-          token,
-          native,
-          from_visible,
-          to_visible,
-          to_outer,
-          elapsed,
-          move_duration,
-          total_duration,
-          easing,
-          current_visible,
-          appearance,
-          proxy_active,
-          cancelled,
-          done,
-        } => {
-          if cancelled.load(Ordering::Acquire) {
-            finished_tokens.push(token);
-            continue;
-          }
-
-          if elapsed < move_duration {
-            let p = progress(elapsed, move_duration);
-            let eased = easing.apply(p);
-            let rect = interpolate_rect(&from_visible, &to_visible, eased);
-            *lock(&current_visible) = rect.clone();
 
             let (thumb_opacity, border_color) = {
-              let guard = lock(&appearance);
+              let guard = lock(&p.shared.appearance);
               (guard.thumb_opacity, guard.border_color.clone())
             };
             if let Some(handle) = proxy_handles.get_mut(&token) {
@@ -654,35 +586,38 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
                 handle,
                 &rect,
                 thumb_opacity,
+                u8::MAX,
                 border_color.as_ref(),
               );
             }
           } else {
-            // Glide completed: restore real window opacity first, then
+            // Restore the real window's opacity/state first and then
             // release the overlay so there is never a blank frame.
             if let Some(handle) = proxy_handles.remove(&token) {
               proxy_natives.remove(&token);
-              let restore_opacity = lock(&appearance).restore_opacity;
-              restore_window_opacity(&native, restore_opacity);
+              let restore_opacity =
+                lock(&p.shared.appearance).restore_opacity;
+              restore_window_opacity(&p.native, restore_opacity);
               proxy_pool.release(handle);
-              proxy_active.store(false, Ordering::Release);
+              p.shared.proxy_active.store(false, Ordering::Release);
             }
 
             // Guard target outer frame during any trailing settle tail
             // (and once on final completion).
-            if native
+            if p
+              .native
               .frame_with_shadows()
-              .is_ok_and(|current| current != to_outer)
+              .is_ok_and(|current| current != p.to_outer)
             {
-              if let Err(err) = set_frame(&native, &to_outer, true) {
+              if let Err(err) = set_frame(&p.native, &p.to_outer, true) {
                 tracing::debug!(
                   "Failed to settle window after proxy move: {err}"
                 );
               }
             }
 
-            if elapsed >= total_duration {
-              done.store(true, Ordering::Release);
+            if elapsed >= p.total_duration {
+              p.shared.done.store(true, Ordering::Release);
               finished_tokens.push(token);
             }
           }
@@ -690,11 +625,10 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
       }
     }
 
-    if !finished_tokens.is_empty() {
-      let mut state = lock(mutex);
-      for token in finished_tokens {
-        state.entries.remove(&token);
-      }
+    proxy_pool.commit_updates();
+
+    for token in finished_tokens.drain(..) {
+      local_entries.remove(&token);
     }
   }
 
@@ -917,12 +851,14 @@ impl WindowAnimations {
       done: Arc::clone(&done),
     };
 
+    let last_visible = spec.from_visible.clone();
     self.ensure_driver().push_entry(
       token,
       DriverEntry::Proxy(ProxyDriverEntry {
         native: spec.native,
         from_visible: spec.from_visible,
         to_visible: spec.to_visible,
+        last_visible,
         to_outer: spec.to_outer,
         started_at: now,
         move_duration: spec.move_duration,
