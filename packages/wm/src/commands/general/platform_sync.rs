@@ -159,6 +159,8 @@ pub fn platform_sync(
   if state.pending_sync.needs_focused_effect_update()
     || state.pending_sync.needs_all_effects_update()
   {
+    let force_all_effects = state.pending_sync.needs_all_effects_update();
+
     // Keep reference to the previous window that had focus effects
     // applied.
     let prev_effects_window = state.prev_effects_window.clone();
@@ -173,6 +175,7 @@ pub fn platform_sync(
       apply_focused_window_effects(
         &window,
         has_focus_changed,
+        force_all_effects,
         state,
         config,
       );
@@ -185,24 +188,24 @@ pub fn platform_sync(
     // For the sake of performance, we only update the border of the
     // previously focused window. If the `reset_window_effects` flag is
     // passed, the unfocused border is applied to all unfocused windows.
-    let unfocused_windows =
-      if state.pending_sync.needs_all_effects_update() {
-        state.windows()
-      } else {
-        prev_effects_window.into_iter().collect()
-      }
-      .into_iter()
-      .filter(|window| {
-        window.id() != focused_container.id()
-          && !window.is_detached()
-          && !state.ignored_windows.contains(&window.native())
-      })
-      .collect::<Vec<_>>();
+    let unfocused_windows = if force_all_effects {
+      state.windows()
+    } else {
+      prev_effects_window.into_iter().collect()
+    }
+    .into_iter()
+    .filter(|window| {
+      window.id() != focused_container.id()
+        && !window.is_detached()
+        && !state.ignored_windows.contains(&window.native())
+    })
+    .collect::<Vec<_>>();
 
     for window in unfocused_windows {
       apply_unfocused_window_effects(
         &window,
         prev_effects_window_id == Some(window.id()),
+        force_all_effects,
         state,
         config,
       );
@@ -609,6 +612,10 @@ fn redraw_containers(
   let monitors_by_hide_corner = state.monitors_by_hide_corner();
   let prev_focused_id =
     state.prev_effects_window.as_ref().map(CommonGetters::id);
+  #[cfg(target_os = "windows")]
+  let tacky_borders_active = has_tacky_borders();
+  #[cfg(not(target_os = "windows"))]
+  let tacky_borders_active = false;
 
   for window in windows_to_update.iter().rev() {
     let workspace =
@@ -680,6 +687,7 @@ fn redraw_containers(
       is_visible,
       is_focused,
       move_hint,
+      tacky_borders_active,
       &mut state.animations,
       config,
     ) {
@@ -746,6 +754,9 @@ fn reposition_window(
   // LINT: `move_hint` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   move_hint: MoveHint<'_>,
+  // LINT: `tacky_borders_active` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  tacky_borders_active: bool,
   // LINT: `animations` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   animations: &mut WindowAnimations,
@@ -965,7 +976,28 @@ fn reposition_window(
           if is_managed_borderless_fs {
             window.set_has_pending_initial_placement(false);
           } else {
-            swp_flags |= SWP_FRAMECHANGED;
+            let current_outer = window.native().frame_with_shadows().ok();
+            let frame_unchanged = current_outer.as_ref() == Some(&rect);
+            let hide_title_bar_enabled = config
+              .value
+              .window_effects
+              .focused_window
+              .hide_title_bar
+              .enabled
+              || config
+                .value
+                .window_effects
+                .other_windows
+                .hide_title_bar
+                .enabled;
+
+            if should_send_frame_changed(
+              frame_unchanged,
+              should_restore,
+              hide_title_bar_enabled,
+            ) {
+              swp_flags |= SWP_FRAMECHANGED;
+            }
 
             // Newly managed visible windows animate quickly from their OS
             // frame to their target tile (with a settle tail) instead of
@@ -1033,8 +1065,12 @@ fn reposition_window(
                       move_duration
                     };
 
-                  let border_color =
-                    proxy_border_color(window, is_focused, config);
+                  let border_color = proxy_border_color_with_tacky(
+                    window,
+                    is_focused,
+                    config,
+                    tacky_borders_active,
+                  );
                   let proxy_stays_cloaked = !start.delay.is_zero()
                     && config.value.general.hide_method
                       == HideMethod::Cloak;
@@ -1069,16 +1105,37 @@ fn reposition_window(
 
             if started_proxy {
               // Real window is invisible behind the DWM overlay: move and
-              // resize it once directly to its final frame.
-              window.native().set_window_pos(z_order, &rect, swp_flags)?;
+              // resize it once directly to its final frame only when
+              // needed.
+              if frame_unchanged && !should_restore {
+                if !matches!(z_order, WindowZOrder::Normal) {
+                  window.native().set_window_pos(
+                    z_order,
+                    &rect,
+                    (swp_flags & !SWP_NOCOPYBITS)
+                      | SWP_NOMOVE
+                      | SWP_NOSIZE,
+                  )?;
+                }
+              } else {
+                window
+                  .native()
+                  .set_window_pos(z_order, &rect, swp_flags)?;
+              }
             } else {
               let initial_swp_flags = if let Some(start) = &move_start {
                 // Avoid wiping client pixels when an animation is
                 // starting, and skip a redundant move/resize when starting
-                // in place.
+                // in place or when size is unchanged.
                 let mut flags = swp_flags & !SWP_NOCOPYBITS;
                 if start.animate_size {
                   flags |= SWP_NOMOVE | SWP_NOSIZE;
+                } else if current_outer.as_ref().is_some_and(|current| {
+                  current.width() == rect.width()
+                    && current.height() == rect.height()
+                }) {
+                  flags &= !SWP_FRAMECHANGED;
+                  flags |= SWP_NOSIZE;
                 }
                 flags
               } else {
@@ -1209,6 +1266,15 @@ const INITIAL_PLACEMENT_ANIMATION_MAX_MS: u32 = 140;
 #[cfg(target_os = "windows")]
 const INITIAL_PLACEMENT_SETTLE_DURATION: Duration =
   Duration::from_millis(200);
+
+#[cfg(target_os = "windows")]
+fn should_send_frame_changed(
+  frame_unchanged: bool,
+  should_restore: bool,
+  hide_title_bar_enabled: bool,
+) -> bool {
+  !frame_unchanged || should_restore || hide_title_bar_enabled
+}
 
 /// Returns whether a move animation should use a GPU-composited DWM
 /// thumbnail proxy overlay.
@@ -1716,6 +1782,7 @@ fn apply_unfocused_window_effects(
   // LINT: `was_previously_focused` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   was_previously_focused: bool,
+  force_all_effects: bool,
   state: &mut WmState,
   config: &UserConfig,
 ) {
@@ -1760,6 +1827,7 @@ fn apply_unfocused_window_effects(
           border: false,
           transparency: true,
         },
+        force_all_effects,
         &mut state.animations,
         config,
       );
@@ -1780,6 +1848,7 @@ fn apply_unfocused_window_effects(
     window,
     false,
     AnimatedEffects::default(),
+    force_all_effects,
     &mut state.animations,
     config,
   );
@@ -1792,6 +1861,7 @@ fn apply_focused_window_effects(
   // LINT: `has_focus_changed` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   has_focus_changed: bool,
+  force_all_effects: bool,
   state: &mut WmState,
   config: &UserConfig,
 ) {
@@ -1845,6 +1915,7 @@ fn apply_focused_window_effects(
           window,
           true,
           animated_effects,
+          force_all_effects,
           &mut state.animations,
           config,
         );
@@ -1886,6 +1957,7 @@ fn apply_focused_window_effects(
         window,
         true,
         animated_effects,
+        force_all_effects,
         &mut state.animations,
         config,
       );
@@ -1906,6 +1978,7 @@ fn apply_focused_window_effects(
     window,
     true,
     AnimatedEffects::default(),
+    force_all_effects,
     &mut state.animations,
     config,
   );
@@ -2030,6 +2103,9 @@ fn apply_window_effects(
   // LINT: `animated_effects` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   animated_effects: AnimatedEffects,
+  // LINT: `force_all_effects` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  force_all_effects: bool,
   // LINT: `animations` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   animations: &mut WindowAnimations,
@@ -2070,7 +2146,26 @@ fn apply_window_effects(
   if window_effects.focused_window.corner_style.enabled
     || window_effects.other_windows.corner_style.enabled
   {
-    apply_corner_effect(window, effect_config);
+    let focused_corner =
+      if window_effects.focused_window.corner_style.enabled {
+        &window_effects.focused_window.corner_style.style
+      } else {
+        &CornerStyle::Default
+      };
+    let other_corner = if window_effects.other_windows.corner_style.enabled
+    {
+      &window_effects.other_windows.corner_style.style
+    } else {
+      &CornerStyle::Default
+    };
+    let is_fs = is_fullscreen_or_borderless(window);
+    let skip_unchanged_corner = !is_fs
+      && !force_all_effects
+      && focused_corner == other_corner
+      && window.display_state() == DisplayState::Shown;
+    if !skip_unchanged_corner {
+      apply_corner_effect(window, effect_config);
+    }
   }
 
   #[cfg(target_os = "windows")]
@@ -2267,10 +2362,11 @@ fn resolve_proxy_border_color(
 }
 
 #[cfg(target_os = "windows")]
-fn proxy_border_color(
+fn proxy_border_color_with_tacky(
   window: &WindowContainer,
   is_focused: bool,
   config: &UserConfig,
+  tacky_borders_active: bool,
 ) -> Option<Color> {
   let effect_config = if is_focused {
     &config.value.window_effects.focused_window
@@ -2280,6 +2376,20 @@ fn proxy_border_color(
   resolve_proxy_border_color(
     is_fullscreen_or_borderless(window),
     effect_config,
+    tacky_borders_active,
+  )
+}
+
+#[cfg(target_os = "windows")]
+fn proxy_border_color(
+  window: &WindowContainer,
+  is_focused: bool,
+  config: &UserConfig,
+) -> Option<Color> {
+  proxy_border_color_with_tacky(
+    window,
+    is_focused,
+    config,
     has_tacky_borders(),
   )
 }
@@ -2323,6 +2433,7 @@ fn sync_proxy_transparency(
       border: false,
       transparency: true,
     },
+    false,
     animations,
     config,
   );
@@ -2377,8 +2488,8 @@ mod tests {
     is_borderless_fullscreen_frame, outer_to_visible_rect,
     plan_initial_placement_animation, plan_move_animation,
     resolve_proxy_border_color, should_animate_transparency_transition,
-    should_settle_initial_placement, should_skip_transparency,
-    should_use_proxy_move, stacked_z_orders,
+    should_send_frame_changed, should_settle_initial_placement,
+    should_skip_transparency, should_use_proxy_move, stacked_z_orders,
   };
   use crate::{
     models::TilingWindow, traits::WindowGetters, user_config::UserConfig,
@@ -2941,6 +3052,15 @@ mod tests {
       (0x8d, 0xbc, 0xff, 0xff)
     );
     assert!(resolve_proxy_border_color(true, focused, false).is_none());
+  }
+
+  #[test]
+  fn skips_swp_framechanged_when_frame_unchanged_without_restore_or_title_bar(
+  ) {
+    assert!(!should_send_frame_changed(true, false, false));
+    assert!(should_send_frame_changed(false, false, false));
+    assert!(should_send_frame_changed(true, true, false));
+    assert!(should_send_frame_changed(true, false, true));
   }
 
   #[test]
