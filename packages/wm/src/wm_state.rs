@@ -5,11 +5,11 @@ use tokio::sync::mpsc::{self};
 use tracing::warn;
 use uuid::Uuid;
 use wm_common::{BindingModeConfig, HideCorner, WindowState, WmEvent};
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{
   Direction, Dispatcher, Display, NativeWindow, Point, Rect,
 };
-#[cfg(target_os = "windows")]
-use wm_platform::{NativeWindowWindowsExt, OpacityValue};
 
 use crate::{
   animations::{WindowAnimations, WorkspaceSlide},
@@ -723,9 +723,9 @@ impl Drop for WmState {
 
         let _ = window.native().set_taskbar_visibility(true);
         let _ = window.native().set_border_color(None);
-        let _ = window
-          .native()
-          .set_transparency(&OpacityValue::from_alpha(u8::MAX));
+        if window.has_applied_transparency() {
+          let _ = window.native().clear_transparency();
+        }
       }
     }
   }
