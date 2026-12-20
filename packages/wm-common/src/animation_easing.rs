@@ -10,6 +10,9 @@ pub enum AnimationEasing {
   /// Constant speed.
   Linear,
 
+  /// Starts slow and speeds up.
+  EaseInQuad,
+
   /// Starts fast and gently slows down.
   EaseOutQuad,
 
@@ -37,6 +40,7 @@ impl AnimationEasing {
 
     match self {
       Self::Linear => t,
+      Self::EaseInQuad => t * t,
       Self::EaseOutQuad => 1.0 - (1.0 - t).powi(2),
       Self::EaseOutCubic => 1.0 - (1.0 - t).powi(3),
       Self::EaseInOutCubic => {
@@ -60,8 +64,9 @@ impl AnimationEasing {
 mod tests {
   use super::AnimationEasing;
 
-  const ALL: [AnimationEasing; 5] = [
+  const ALL: [AnimationEasing; 6] = [
     AnimationEasing::Linear,
+    AnimationEasing::EaseInQuad,
     AnimationEasing::EaseOutQuad,
     AnimationEasing::EaseOutCubic,
     AnimationEasing::EaseInOutCubic,
