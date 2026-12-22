@@ -72,7 +72,7 @@ pub fn focus_workspace(
     // Animate the outgoing workspace out first, then slide in the newly
     // displayed workspace from the side of the switch. Skip all slide
     // animations when leaving or entering a workspace with a fullscreen or
-    // borderless fullscreen window, or when switching to an empty
+    // borderless fullscreen window, or when switching to or from an empty
     // workspace.
     let is_switching_workspace =
       displayed_workspace.id() != target_workspace.id();
@@ -84,9 +84,12 @@ pub fn focus_workspace(
     if has_outgoing_fullscreen {
       state.pending_workspace_slide = None;
       state.pending_sync.queue_leaving_fullscreen();
-    } else if !target_workspace.has_children() || has_incoming_fullscreen {
-      // Switching to an empty workspace or a fullscreen workspace skips
-      // the transition (empty -> populated still animates).
+    } else if !displayed_workspace.has_children()
+      || !target_workspace.has_children()
+      || has_incoming_fullscreen
+    {
+      // Switching to or from an empty workspace, or to a fullscreen
+      // workspace, skips the transition.
       state.pending_workspace_slide = None;
     } else {
       let has_outgoing_windows = displayed_workspace
@@ -102,13 +105,18 @@ pub fn focus_workspace(
           )
         });
 
-      state.pending_workspace_slide = WorkspaceSlide::new(
-        displayed_workspace.id(),
-        target_workspace.id(),
-        config.workspace_config_index(&displayed_workspace.config().name),
-        config.workspace_config_index(&target_workspace.config().name),
-        has_outgoing_windows,
-      );
+      state.pending_workspace_slide = if has_outgoing_windows {
+        WorkspaceSlide::new(
+          displayed_workspace.id(),
+          target_workspace.id(),
+          config
+            .workspace_config_index(&displayed_workspace.config().name),
+          config.workspace_config_index(&target_workspace.config().name),
+          true,
+        )
+      } else {
+        None
+      };
     }
 
     // Display the workspace to switch focus to.
@@ -339,7 +347,7 @@ mod tests {
   }
 
   #[test]
-  fn queues_workspace_slide_when_switching_from_empty_workspace() {
+  fn skips_workspace_slide_when_switching_from_empty_workspace() {
     let (mut state, config, _) = two_workspaces(false, true);
 
     focus_workspace(
@@ -349,7 +357,49 @@ mod tests {
     )
     .expect("focus workspace 2");
 
-    assert!(state.pending_workspace_slide.is_some());
+    assert!(state.pending_workspace_slide.is_none());
+  }
+
+  #[test]
+  fn skips_workspace_slide_when_switching_from_minimized_only_workspace() {
+    let (mut state, config) = test_state_and_config();
+
+    let minimized = TilingWindow::mock()
+      .call()
+      .to_non_tiling(WindowState::Minimized, None);
+    minimized.set_display_state(DisplayState::Hidden);
+    let ws1 = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(vec![minimized.clone()])
+      .call();
+
+    let ws2_tile = TilingWindow::mock().call();
+    ws2_tile.set_display_state(DisplayState::Hidden);
+    let ws2 = Workspace::mock()
+      .name("2".to_string())
+      .tiling_containers(vec![ws2_tile.into()])
+      .call();
+
+    let monitor = Monitor::mock()
+      .workspaces(vec![ws1.clone(), ws2.clone()])
+      .call();
+    attach_container(
+      &monitor.into(),
+      &state.root_container.clone().into(),
+      None,
+    )
+    .expect("attach monitor");
+    set_focused_descendant(&ws2.into(), None);
+    set_focused_descendant(&minimized.into(), None);
+
+    focus_workspace(
+      WorkspaceTarget::Name("2".to_string()),
+      &mut state,
+      &config,
+    )
+    .expect("focus workspace 2");
+
+    assert!(state.pending_workspace_slide.is_none());
   }
 
   #[test]
