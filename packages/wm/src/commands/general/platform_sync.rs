@@ -654,6 +654,10 @@ fn redraw_containers(
   let tacky_borders_active = has_tacky_borders();
   #[cfg(not(target_os = "windows"))]
   let tacky_borders_active = false;
+  #[cfg(target_os = "windows")]
+  let slide_started_at = workspace_slide.map(|_| Instant::now());
+  #[cfg(not(target_os = "windows"))]
+  let slide_started_at: Option<std::time::Instant> = None;
 
   for window in windows_to_update.iter().rev() {
     let workspace =
@@ -729,6 +733,7 @@ fn redraw_containers(
       move_hint,
       suppress_animations,
       tacky_borders_active,
+      slide_started_at,
       &mut state.animations,
       config,
     ) {
@@ -747,6 +752,10 @@ fn redraw_containers(
         window.display_state(),
         DisplayState::Showing | DisplayState::Hiding
       )
+      && (is_visible
+        || !state
+          .animations
+          .has_deferred_cloak_exit(window.native().id()))
     {
       if let Err(err) = window.native().set_taskbar_visibility(is_visible)
       {
@@ -803,6 +812,9 @@ fn reposition_window(
   // LINT: `tacky_borders_active` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   tacky_borders_active: bool,
+  // LINT: `slide_started_at` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  slide_started_at: Option<Instant>,
   // LINT: `animations` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   animations: &mut WindowAnimations,
@@ -851,8 +863,9 @@ fn reposition_window(
   }
 
   // Phase 1 of workspace switch: animate the outgoing window via a
-  // GPU-composited fade/slide proxy overlay, then cloak the real window
-  // immediately so the desktop never waits on the app's UI thread.
+  // GPU-composited opaque slide proxy overlay. When possible, keep the
+  // real window uncloaked (at `LWA_ALPHA = 0`) until Phase 2 enters so OS
+  // focus stays on Workspace A until the first frame of Workspace B.
   #[cfg(target_os = "windows")]
   if let MoveHint::SlideOut(slide) = move_hint {
     if !is_visible
@@ -863,6 +876,7 @@ fn reposition_window(
         WindowState::Tiling | WindowState::Floating(_)
       )
     {
+      let mut deferred_cloak = false;
       let (out_duration, _) = slide.split_durations(
         config.value.animations.workspace_switch.duration_ms,
       );
@@ -881,27 +895,45 @@ fn reposition_window(
             workspace_rect.height(),
           );
           let native_clone = window.native().clone();
-          let thumb_opacity = native_clone
-            .layered_alpha_state()
-            .flatten()
-            .unwrap_or(u8::MAX);
+          // Finish any active focus fade first so it can't overwrite
+          // `LWA_ALPHA = 0` mid-Phase-1.
+          animations.cancel(native_clone.id(), AnimationKind::Focus);
+          let layered_state = native_clone.layered_alpha_state();
+          let cloak_on_finish = layered_state.is_some();
+          let restore_opacity = layered_state.flatten();
+          let thumb_opacity = restore_opacity.unwrap_or(u8::MAX);
+          let border_color = proxy_border_color_with_tacky(
+            window,
+            is_focused,
+            config,
+            tacky_borders_active,
+          );
+          let hide_taskbar_on_finish =
+            cloak_on_finish && !config.value.general.show_all_in_taskbar;
 
-          animations.start_proxy_exit(
+          let started_exit = animations.start_proxy_exit(
             native_clone.id(),
             ProxyExitSpec {
               native: native_clone,
               from_visible,
               to_visible,
+              started_at: slide_started_at.unwrap_or_else(Instant::now),
               duration: out_duration,
               easing: AnimationEasing::EaseInQuad,
               top_most: matches!(z_order, WindowZOrder::TopMost),
               thumb_opacity,
-              border_color: None,
+              restore_opacity,
+              border_color,
+              cloak_on_finish,
+              hide_taskbar_on_finish,
             },
           );
+          deferred_cloak = started_exit && cloak_on_finish;
         }
       }
-      window.native().set_cloaked(true)?;
+      if !deferred_cloak {
+        window.native().set_cloaked(true)?;
+      }
       return Ok(());
     }
   }
@@ -1167,6 +1199,12 @@ fn reposition_window(
                       focus_on_start: proxy_stays_cloaked && is_focused,
                       // Incoming windows slide in fully opaque.
                       fade_in: false,
+                      started_at: matches!(
+                        move_hint,
+                        MoveHint::SlideIn(_)
+                      )
+                      .then_some(slide_started_at)
+                      .flatten(),
                     },
                   );
                   if started_proxy {
@@ -1254,9 +1292,16 @@ fn reposition_window(
                     ),
                   );
                 } else {
-                  animations.start(
+                  let started_at =
+                    if matches!(move_hint, MoveHint::SlideIn(_)) {
+                      slide_started_at.unwrap_or_else(Instant::now)
+                    } else {
+                      Instant::now()
+                    };
+                  animations.start_at(
                     window.native().id(),
                     AnimationKind::Move,
+                    started_at,
                     Duration::from_millis(u64::from(
                       move_config.duration_ms,
                     )),
@@ -1916,6 +1961,45 @@ fn apply_unfocused_window_effects(
     )
   {
     return;
+  }
+
+  #[cfg(target_os = "windows")]
+  if state
+    .animations
+    .has_deferred_cloak_exit(window.native().id())
+  {
+    let target_alpha = desired_transparency_alpha(
+      window,
+      &config.value.window_effects.other_windows,
+    );
+    let deferred_border =
+      (config.value.window_effects.focused_window.border.enabled
+        || config.value.window_effects.other_windows.border.enabled)
+        .then(|| {
+          config
+            .value
+            .window_effects
+            .other_windows
+            .border
+            .enabled
+            .then(|| {
+              config
+                .value
+                .window_effects
+                .other_windows
+                .border
+                .color
+                .clone()
+            })
+        });
+    if state.animations.defer_proxy_exit_unfocus(
+      window.native().id(),
+      target_alpha,
+      deferred_border,
+    ) {
+      window.set_has_applied_transparency(target_alpha.is_some());
+      return;
+    }
   }
 
   #[cfg(target_os = "windows")]
@@ -2748,6 +2832,16 @@ fn apply_transparency_effect(
   {
     let target_alpha = desired_transparency_alpha(window, effect_config);
     if animations.update_proxy_opacity(window_id, target_alpha) {
+      window.set_has_applied_transparency(target_alpha.is_some());
+      return;
+    }
+  }
+
+  if !is_transitioning_from_fullscreen
+    && animations.has_deferred_cloak_exit(window_id)
+  {
+    let target_alpha = desired_transparency_alpha(window, effect_config);
+    if animations.defer_proxy_exit_unfocus(window_id, target_alpha, None) {
       window.set_has_applied_transparency(target_alpha.is_some());
       return;
     }

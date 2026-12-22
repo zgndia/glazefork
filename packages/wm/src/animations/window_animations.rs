@@ -110,6 +110,7 @@ pub struct ProxyMoveSpec {
   pub uncloak_on_start: bool,
   pub focus_on_start: bool,
   pub fade_in: bool,
+  pub started_at: Option<Instant>,
 }
 
 /// Parameters for a GPU-composited DWM thumbnail proxy slide/fade-out
@@ -119,11 +120,15 @@ pub struct ProxyExitSpec {
   pub native: NativeWindow,
   pub from_visible: Rect,
   pub to_visible: Rect,
+  pub started_at: Instant,
   pub duration: Duration,
   pub easing: AnimationEasing,
   pub top_most: bool,
   pub thumb_opacity: u8,
+  pub restore_opacity: Option<u8>,
   pub border_color: Option<Color>,
+  pub cloak_on_finish: bool,
+  pub hide_taskbar_on_finish: bool,
 }
 
 /// Steps of an animation, shared between its task/driver and the main
@@ -144,6 +149,7 @@ struct ProxyAppearance {
   thumb_opacity: u8,
   restore_opacity: Option<u8>,
   border_color: Option<Color>,
+  restore_border_color: Option<Option<Color>>,
   appearance_overridden: bool,
 }
 
@@ -152,6 +158,7 @@ struct ProxySharedState {
   current_visible: Arc<Mutex<Rect>>,
   appearance: Arc<Mutex<ProxyAppearance>>,
   is_proxy_move: bool,
+  is_deferred_cloak_exit: bool,
   proxy_active: Arc<AtomicBool>,
   proxy_released: Arc<AtomicBool>,
   cancelled: Arc<AtomicBool>,
@@ -265,13 +272,16 @@ struct ProxyDriverEntry {
 
 #[cfg(target_os = "windows")]
 struct ProxyExitDriverEntry {
+  native: NativeWindow,
   from_visible: Rect,
   to_visible: Rect,
   started_at: Instant,
   duration: Duration,
   easing: AnimationEasing,
-  thumb_opacity: u8,
-  border_color: Option<Color>,
+  cloak_on_finish: bool,
+  hide_taskbar_on_finish: bool,
+  appearance: Arc<Mutex<ProxyAppearance>>,
+  proxy_released: Arc<AtomicBool>,
   cancelled: Arc<AtomicBool>,
   done: Arc<AtomicBool>,
 }
@@ -592,6 +602,9 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
     last_tick = now;
     finished_tokens.clear();
 
+    // Pass 1: advance `Steps` and `Proxy` entries first so Phase 2
+    // uncloaks and focuses the incoming workspace's window before any
+    // outgoing `ProxyExit` drops focus/cloaks its window on the same tick.
     for (&token, entry) in &mut local_entries {
       match entry {
         DriverEntry::Steps(s) => {
@@ -772,37 +785,65 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
             }
           }
         }
-        DriverEntry::ProxyExit(p) => {
-          if p.cancelled.load(Ordering::Acquire) {
-            finished_tokens.push(token);
-            continue;
-          }
+        DriverEntry::ProxyExit(_) => {}
+      }
+    }
 
-          let elapsed = now.saturating_duration_since(p.started_at);
-          if elapsed < p.duration {
-            let prog = progress(elapsed, p.duration);
-            let eased = p.easing.apply(prog);
-            let rect =
-              interpolate_rect(&p.from_visible, &p.to_visible, eased);
-            // The outgoing window slides out fully opaque; it must never
-            // turn transparent during the switch.
-            if let Some(handle) = proxy_handles.get_mut(&token) {
-              proxy_pool.update(
-                handle,
-                &rect,
-                p.thumb_opacity,
-                u8::MAX,
-                p.border_color.as_ref(),
-              );
-            }
-          } else {
-            if let Some(handle) = proxy_handles.remove(&token) {
-              proxy_pool.release(handle);
-            }
-            p.done.store(true, Ordering::Release);
-            finished_tokens.push(token);
+    // Pass 2: advance and finalize `ProxyExit` entries after Pass 1 has
+    // already uncloaked and focused the incoming workspace's window.
+    for (&token, entry) in &mut local_entries {
+      let DriverEntry::ProxyExit(p) = entry else {
+        continue;
+      };
+      if p.cancelled.load(Ordering::Acquire) {
+        finished_tokens.push(token);
+        continue;
+      }
+
+      let elapsed = now.saturating_duration_since(p.started_at);
+      if elapsed < p.duration {
+        let prog = progress(elapsed, p.duration);
+        let eased = p.easing.apply(prog);
+        let rect = interpolate_rect(&p.from_visible, &p.to_visible, eased);
+        let (thumb_opacity, border_color) = {
+          let guard = lock(&p.appearance);
+          (guard.thumb_opacity, guard.border_color.clone())
+        };
+        // The outgoing window slides out fully opaque; it must never
+        // turn transparent during the switch.
+        if let Some(handle) = proxy_handles.get_mut(&token) {
+          proxy_pool.update(
+            handle,
+            &rect,
+            thumb_opacity,
+            u8::MAX,
+            border_color.as_ref(),
+          );
+        }
+      } else {
+        if p.cloak_on_finish {
+          // Cloak while the real window is still `LWA_ALPHA = 0` so there
+          // is never a flash, then apply its deferred unfocused effects.
+          let _ = p.native.set_cloaked(true);
+          if p.hide_taskbar_on_finish {
+            let _ = p.native.set_taskbar_visibility(false);
+          }
+          let (restore_opacity, restore_border_color) = {
+            let guard = lock(&p.appearance);
+            (guard.restore_opacity, guard.restore_border_color.clone())
+          };
+          restore_window_opacity(&p.native, restore_opacity);
+          if let Some(border_color) = restore_border_color {
+            let _ = p.native.set_border_color(border_color.as_ref());
           }
         }
+        proxy_natives.remove(&token);
+        if let Some(handle) = proxy_handles.remove(&token) {
+          proxy_pool.release(handle);
+        }
+        p.proxy_released.store(true, Ordering::Release);
+        p.done.store(true, Ordering::Release);
+        finished_tokens.push(token);
       }
     }
 
@@ -884,9 +925,31 @@ impl WindowAnimations {
     easing: AnimationEasing,
     steps: AnimationSteps,
   ) {
+    self.start_at(
+      window_id,
+      kind,
+      Instant::now(),
+      duration,
+      easing,
+      steps,
+    );
+  }
+
+  /// Like [`Self::start`], using `started_at` as the animation's clock
+  /// origin so paired animations (e.g. two-phase workspace slides) share
+  /// the exact same transition tick.
+  pub fn start_at(
+    &mut self,
+    window_id: WindowId,
+    kind: AnimationKind,
+    started_at: Instant,
+    duration: Duration,
+    easing: AnimationEasing,
+    steps: AnimationSteps,
+  ) {
     self.cancel(window_id, kind);
 
-    let now = Instant::now();
+    let now = started_at;
     self.running.retain(|_, animation| {
       !animation.is_finished() || now < animation.settles_at
     });
@@ -983,7 +1046,7 @@ impl WindowAnimations {
   ) -> bool {
     self.cancel(window_id, AnimationKind::Move);
 
-    let now = Instant::now();
+    let now = spec.started_at.unwrap_or_else(Instant::now);
     self.running.retain(|_, animation| {
       !animation.is_finished() || now < animation.settles_at
     });
@@ -1026,6 +1089,7 @@ impl WindowAnimations {
       thumb_opacity: spec.thumb_opacity,
       restore_opacity: spec.restore_opacity,
       border_color: spec.border_color,
+      restore_border_color: None,
       appearance_overridden: false,
     }));
     let proxy_active = Arc::new(AtomicBool::new(!is_delayed));
@@ -1040,6 +1104,7 @@ impl WindowAnimations {
       current_visible: Arc::clone(&current_visible),
       appearance: Arc::clone(&appearance),
       is_proxy_move: true,
+      is_deferred_cloak_exit: false,
       proxy_active: Arc::clone(&proxy_active),
       proxy_released: Arc::clone(&proxy_released),
       cancelled: Arc::clone(&cancelled),
@@ -1049,6 +1114,7 @@ impl WindowAnimations {
       current_visible,
       appearance,
       is_proxy_move: true,
+      is_deferred_cloak_exit: false,
       proxy_active,
       proxy_released,
       cancelled: Arc::clone(&cancelled),
@@ -1095,12 +1161,13 @@ impl WindowAnimations {
     true
   }
 
-  /// Starts a 165Hz GPU-composited DWM thumbnail proxy slide/fade-out for
-  /// an outgoing workspace window without touching the real window's
-  /// opacity or `tacky-borders`.
+  /// Starts a 165Hz GPU-composited DWM thumbnail proxy slide-out for an
+  /// outgoing workspace window.
   ///
-  /// The overlay is positioned over `spec.from_visible` before returning
-  /// so the caller can immediately cloak the real window.
+  /// When `spec.cloak_on_finish` is set, the real window stays uncloaked
+  /// (keeping OS focus until Phase 2 focuses the incoming workspace) and
+  /// is hidden via `LWA_ALPHA = 0` behind the sliding overlay until the
+  /// driver finishes Phase 1.
   #[cfg(target_os = "windows")]
   pub fn start_proxy_exit(
     &mut self,
@@ -1109,7 +1176,7 @@ impl WindowAnimations {
   ) -> bool {
     self.cancel(window_id, AnimationKind::Move);
 
-    let now = Instant::now();
+    let now = spec.started_at;
     self.running.retain(|_, animation| {
       !animation.is_finished() || now < animation.settles_at
     });
@@ -1121,31 +1188,44 @@ impl WindowAnimations {
     let token = self.alloc_token();
     if !self.ensure_driver().acquire_proxy_sync(
       token,
-      spec.native,
+      spec.native.clone(),
       spec.from_visible.clone(),
       spec.thumb_opacity,
       u8::MAX,
       spec.border_color.clone(),
       spec.top_most,
-      false,
+      spec.cloak_on_finish,
     ) {
+      return false;
+    }
+
+    if spec.cloak_on_finish
+      && spec
+        .native
+        .set_transparency(&OpacityValue::from_alpha(0))
+        .is_err()
+    {
+      self.ensure_driver().release_proxy_no_restore_sync(token);
       return false;
     }
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
+    let proxy_released = Arc::new(AtomicBool::new(false));
     let appearance = Arc::new(Mutex::new(ProxyAppearance {
       thumb_opacity: spec.thumb_opacity,
-      restore_opacity: None,
-      border_color: spec.border_color.clone(),
+      restore_opacity: spec.restore_opacity,
+      border_color: spec.border_color,
+      restore_border_color: None,
       appearance_overridden: false,
     }));
     let shared_for_running = ProxySharedState {
       current_visible: Arc::new(Mutex::new(spec.from_visible.clone())),
-      appearance,
+      appearance: Arc::clone(&appearance),
       is_proxy_move: false,
+      is_deferred_cloak_exit: spec.cloak_on_finish,
       proxy_active: Arc::new(AtomicBool::new(false)),
-      proxy_released: Arc::new(AtomicBool::new(false)),
+      proxy_released: Arc::clone(&proxy_released),
       cancelled: Arc::clone(&cancelled),
       done: Arc::clone(&done),
     };
@@ -1153,13 +1233,16 @@ impl WindowAnimations {
     self.ensure_driver().push_entry(
       token,
       DriverEntry::ProxyExit(ProxyExitDriverEntry {
+        native: spec.native,
         from_visible: spec.from_visible,
         to_visible: spec.to_visible,
         started_at: now,
         duration: spec.duration,
         easing: spec.easing,
-        thumb_opacity: spec.thumb_opacity,
-        border_color: spec.border_color,
+        cloak_on_finish: spec.cloak_on_finish,
+        hide_taskbar_on_finish: spec.hide_taskbar_on_finish,
+        appearance,
+        proxy_released,
         cancelled: Arc::clone(&cancelled),
         done: Arc::clone(&done),
       }),
@@ -1180,6 +1263,60 @@ impl WindowAnimations {
     );
 
     true
+  }
+
+  /// Returns whether `window_id` has an active deferred-cloak exit proxy
+  /// whose real window is still uncloaked at `LWA_ALPHA = 0`.
+  #[cfg(target_os = "windows")]
+  #[must_use]
+  pub fn has_deferred_cloak_exit(&self, window_id: WindowId) -> bool {
+    self
+      .running
+      .get(&(window_id, AnimationKind::Move))
+      .is_some_and(|animation| {
+        !animation.is_finished()
+          && animation.proxy.as_ref().is_some_and(|proxy| {
+            proxy.is_deferred_cloak_exit
+              && !proxy.proxy_released.load(Ordering::Acquire)
+          })
+      })
+  }
+
+  /// Defers unfocused opacity and border-color updates on an active
+  /// deferred-cloak exit proxy until Phase 1 finishes, leaving its live
+  /// `thumb_opacity` and `border_color` untouched while it slides out.
+  #[cfg(target_os = "windows")]
+  pub fn defer_proxy_exit_unfocus(
+    &self,
+    window_id: WindowId,
+    restore_opacity: Option<u8>,
+    restore_border_color: Option<Option<Color>>,
+  ) -> bool {
+    let Some(animation) =
+      self.running.get(&(window_id, AnimationKind::Move))
+    else {
+      return false;
+    };
+    if animation.is_finished() {
+      return false;
+    }
+    let Some(proxy) = animation.proxy.as_ref() else {
+      return false;
+    };
+    if !proxy.is_deferred_cloak_exit
+      || proxy.proxy_released.load(Ordering::Acquire)
+    {
+      return false;
+    }
+
+    let mut guard = lock(&proxy.appearance);
+    guard.restore_opacity = restore_opacity;
+    if restore_border_color.is_some() {
+      guard.restore_border_color = restore_border_color;
+    }
+    drop(guard);
+    !animation.is_finished()
+      && !proxy.proxy_released.load(Ordering::Acquire)
   }
 
   /// Returns the current interpolated visible rect of an active DWM
@@ -1789,6 +1926,125 @@ mod tests {
     assert!(
       (super::progress(Duration::from_secs(1), duration) - 1.0).abs()
         < 1e-6
+    );
+  }
+
+  #[tokio::test]
+  async fn start_at_shares_clock_origin() {
+    let mut animations = WindowAnimations::default();
+    let origin = std::time::Instant::now()
+      .checked_sub(Duration::from_millis(50))
+      .expect("instant minus 50ms");
+    let calls = Calls::default();
+    let mut steps = calls.steps(false);
+    steps.delay = Duration::from_millis(80);
+
+    animations.start_at(
+      WINDOW,
+      AnimationKind::Move,
+      origin,
+      Duration::from_millis(40),
+      AnimationEasing::Linear,
+      steps,
+    );
+    let animation = animations
+      .running
+      .get(&(WINDOW, AnimationKind::Move))
+      .expect("running animation");
+    assert_eq!(animation.starts_at, origin + Duration::from_millis(80));
+    assert_eq!(
+      animation.settles_at,
+      origin + Duration::from_millis(120) + super::SETTLE_TIME
+    );
+  }
+
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn defer_proxy_exit_unfocus_preserves_live_appearance() {
+    use wm_platform::Color;
+
+    let mut animations = WindowAnimations::default();
+    let focused_border = Color {
+      r: 0x8d,
+      g: 0xbc,
+      b: 0xff,
+      a: 0xff,
+    };
+    let unfocused_border = Color {
+      r: 0x3a,
+      g: 0x42,
+      b: 0x58,
+      a: 0xff,
+    };
+    let appearance =
+      std::sync::Arc::new(std::sync::Mutex::new(super::ProxyAppearance {
+        thumb_opacity: 252,
+        restore_opacity: Some(252),
+        border_color: Some(focused_border.clone()),
+        restore_border_color: None,
+        appearance_overridden: false,
+      }));
+    let cancelled =
+      std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done =
+      std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy_released =
+      std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let now = std::time::Instant::now();
+
+    animations.running.insert(
+      (WINDOW, AnimationKind::Move),
+      super::RunningAnimation {
+        token: 1,
+        steps: None,
+        proxy: Some(super::ProxySharedState {
+          current_visible: std::sync::Arc::new(std::sync::Mutex::new(
+            Rect::from_xy(0, 0, 100, 100),
+          )),
+          appearance: std::sync::Arc::clone(&appearance),
+          is_proxy_move: false,
+          is_deferred_cloak_exit: true,
+          proxy_active: std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+          ),
+          proxy_released,
+          cancelled,
+          done,
+        }),
+        done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+          false,
+        )),
+        cancelled: std::sync::Arc::new(
+          std::sync::atomic::AtomicBool::new(false),
+        ),
+        target: None,
+        starts_at: now,
+        settles_at: now + Duration::from_millis(200),
+      },
+    );
+
+    assert!(animations.has_deferred_cloak_exit(WINDOW));
+    assert!(animations.defer_proxy_exit_unfocus(
+      WINDOW,
+      Some(247),
+      Some(Some(unfocused_border.clone())),
+    ));
+
+    let guard = super::lock(&appearance);
+    assert_eq!(guard.thumb_opacity, 252, "live overlay stays focused");
+    assert_eq!(
+      guard.border_color.as_ref().map(|c| (c.r, c.g, c.b, c.a)),
+      Some((0x8d, 0xbc, 0xff, 0xff)),
+      "live border stays focused"
+    );
+    assert_eq!(guard.restore_opacity, Some(247));
+    assert_eq!(
+      guard
+        .restore_border_color
+        .as_ref()
+        .and_then(|c| c.as_ref())
+        .map(|c| (c.r, c.g, c.b, c.a)),
+      Some((0x3a, 0x42, 0x58, 0xff))
     );
   }
 }
