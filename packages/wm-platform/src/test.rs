@@ -3,6 +3,7 @@
 #[macro_use]
 extern crate libtest_mimic_collect;
 
+mod cloak_journal;
 mod dispatcher;
 mod display;
 mod error;

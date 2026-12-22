@@ -558,7 +558,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindowWindowsExt::set_cloaked`].
   pub(crate) fn set_cloaked(&self, cloaked: bool) -> crate::Result<()> {
-    COM_INIT.with(|com_init| -> crate::Result<()> {
+    let result = COM_INIT.with(|com_init| -> crate::Result<()> {
       com_init.borrow_mut().with_retry(|com| {
         let view_collection = com.application_view_collection()?;
 
@@ -593,7 +593,42 @@ impl NativeWindow {
             crate::Error::Platform("Failed to cloak window.".to_string())
           })
       })
-    })
+    });
+
+    if result.is_ok() {
+      super::cloak_guard::note_cloaked(self.hwnd(), cloaked);
+    }
+
+    result
+  }
+
+  /// Makes the window opaque again if it was left fully transparent
+  /// (LWA_ALPHA of 0). Returns whether the alpha was restored.
+  pub(crate) fn restore_zero_alpha(&self) -> bool {
+    if !self.has_window_style_ex(WS_EX_LAYERED) {
+      return false;
+    }
+
+    let mut alpha = u8::MAX;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+
+    let is_read = unsafe {
+      GetLayeredWindowAttributes(
+        self.hwnd(),
+        None,
+        Some(&raw mut alpha),
+        Some(&raw mut flags),
+      )
+    }
+    .is_ok();
+
+    is_read
+      && flags.contains(LWA_ALPHA)
+      && !flags.contains(LWA_COLORKEY)
+      && alpha == 0
+      && self
+        .set_transparency(&OpacityValue::from_alpha(u8::MAX))
+        .is_ok()
   }
 
   /// Implements [`NativeWindowWindowsExt::stop_flashing`].

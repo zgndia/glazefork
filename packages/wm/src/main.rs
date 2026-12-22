@@ -134,6 +134,20 @@ async fn start_wm(
   // Add application icon to system tray.
   let mut tray = SystemTray::new(&config.path, dispatcher.clone())?;
 
+  // Uncloak windows a previous crashed run left cloaked (before they are
+  // populated), then journal cloaked windows for the next crash.
+  let cloak_journal_path = home::home_dir()
+    .context("Unable to get home directory.")?
+    .join(".glzr/glazewm/cloaked_windows.json");
+  let restored =
+    wm_platform::recover_stranded_windows(&cloak_journal_path);
+  if restored > 0 {
+    tracing::warn!(
+      "Restored {restored} window(s) left cloaked by a previous crash."
+    );
+  }
+  wm_platform::enable_cloak_journal(cloak_journal_path);
+
   let mut wm = WindowManager::new(&mut config, dispatcher.clone())?;
 
   let mut ipc_server = IpcServer::start().await?;
@@ -347,6 +361,7 @@ async fn start_wm(
 
   tracing::info!("Window manager shutting down.");
   wm.cleanup(&mut config, &mut ipc_server);
+  wm_platform::clear_cloak_journal();
 
   Ok(())
 }
