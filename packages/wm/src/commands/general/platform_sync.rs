@@ -1,5 +1,9 @@
 #[cfg(target_os = "windows")]
-use std::time::Duration;
+use std::{
+  collections::HashMap,
+  sync::{Mutex, OnceLock},
+  time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use uuid::Uuid;
@@ -758,11 +762,13 @@ fn redraw_containers(
       let is_non_maximized_fs = matches!(window.state(), WindowState::Fullscreen(s) if !s.maximized);
 
       if is_non_maximized_fs && is_visible {
-        let mark_result = window.native().mark_fullscreen(true);
-        if let Err(err) = mark_result {
-          tracing::warn!("Failed to mark window as fullscreen: {}", err);
-        } else {
-          window.set_has_marked_fullscreen(true);
+        if window.id() != focused_container.id() {
+          let mark_result = window.native().mark_fullscreen(true);
+          if let Err(err) = mark_result {
+            tracing::warn!("Failed to mark window as fullscreen: {}", err);
+          } else {
+            window.set_has_marked_fullscreen(true);
+          }
         }
       } else if !is_non_maximized_fs && window.has_marked_fullscreen() {
         let mark_result = window.native().mark_fullscreen(false);
@@ -2434,38 +2440,84 @@ pub fn is_native_borderless_fullscreen(
   is_borderless_fullscreen_frame(&frame, monitor_rect, has_caption)
 }
 
+#[cfg(target_os = "windows")]
+const FULLSCREEN_CONFIRM_COOLDOWN: Duration = Duration::from_millis(150);
+
+#[cfg(target_os = "windows")]
+static FULLSCREEN_CONFIRM_STATE: OnceLock<
+  Mutex<HashMap<WindowId, (u64, Instant)>>,
+> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn should_trigger_fullscreen_confirm(
+  last_confirmed: Option<Instant>,
+  now: Instant,
+  cooldown: Duration,
+) -> bool {
+  last_confirmed
+    .is_none_or(|last| now.saturating_duration_since(last) >= cooldown)
+}
+
 /// Marks a fullscreen or borderless fullscreen window with the Windows
-/// taskbar immediately, then re-confirms briefly (`75ms`, `250ms`,
-/// `500ms`) without continuous polling so the taskbar never pops up on top
-/// after workspace switches or focus transitions.
+/// taskbar immediately, then re-confirms once after `100ms` without
+/// continuous polling so the taskbar stays behind it without overlapping
+/// COM call storms on focus/workspace transitions.
 #[cfg(target_os = "windows")]
 pub fn confirm_fullscreen_taskbar(
   native: NativeWindow,
   monitor_rect: Option<Rect>,
   is_explicit_fullscreen: bool,
 ) {
+  let window_id = native.id();
+  let generation = {
+    let map =
+      FULLSCREEN_CONFIRM_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    let entry = guard.entry(window_id).or_insert((0, now));
+    let last_confirmed = (entry.0 != 0).then_some(entry.1);
+    if !should_trigger_fullscreen_confirm(
+      last_confirmed,
+      now,
+      FULLSCREEN_CONFIRM_COOLDOWN,
+    ) {
+      return;
+    }
+    entry.0 = entry.0.wrapping_add(1).max(1);
+    entry.1 = now;
+    entry.0
+  };
+
   if let Err(err) = native.mark_fullscreen(true) {
     tracing::warn!("Failed to mark window as fullscreen: {err}");
   }
 
   tokio::spawn(async move {
-    for delay_ms in [75u64, 175, 250] {
-      tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
-      if !native.is_valid() || !native.is_foreground() {
-        break;
-      }
-
-      if !is_explicit_fullscreen
-        && !monitor_rect
-          .as_ref()
-          .is_some_and(|mr| is_native_borderless_fullscreen(&native, mr))
-      {
-        break;
-      }
-
-      _ = native.mark_fullscreen(true);
+    let still_current =
+      FULLSCREEN_CONFIRM_STATE.get().is_some_and(|map| {
+        map
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner)
+          .get(&window_id)
+          .is_some_and(|(current_gen, _)| *current_gen == generation)
+      });
+    if !still_current || !native.is_valid() || !native.is_foreground() {
+      return;
     }
+
+    if !is_explicit_fullscreen
+      && !monitor_rect
+        .as_ref()
+        .is_some_and(|mr| is_native_borderless_fullscreen(&native, mr))
+    {
+      return;
+    }
+
+    _ = native.mark_fullscreen(true);
   });
 }
 
@@ -2723,7 +2775,7 @@ fn apply_transparency_effect(
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-  use std::time::Duration;
+  use std::time::{Duration, Instant};
 
   use wm_common::{
     AnimationEasing, DisplayState, FloatingStateConfig,
@@ -2741,7 +2793,8 @@ mod tests {
     resolve_proxy_border_color, resolve_transparency_action,
     should_animate_transparency_transition, should_send_frame_changed,
     should_settle_initial_placement, should_skip_borderless_reposition,
-    should_skip_transparency, should_use_proxy_move, stacked_z_orders,
+    should_skip_transparency, should_trigger_fullscreen_confirm,
+    should_use_proxy_move, stacked_z_orders,
     workspace_has_active_fullscreen, workspace_has_fullscreen,
     CornerAction, TransparencyAction,
   };
@@ -3566,6 +3619,29 @@ mod tests {
       resolve_corner_action(false, focused, true),
       CornerAction::Apply(CornerStyle::Default)
     );
+  }
+
+  #[test]
+  fn deduplicates_fullscreen_confirm_within_cooldown() {
+    let now = Instant::now();
+    let cooldown = Duration::from_millis(150);
+
+    assert!(should_trigger_fullscreen_confirm(None, now, cooldown));
+    assert!(!should_trigger_fullscreen_confirm(
+      Some(now),
+      now + Duration::from_millis(50),
+      cooldown
+    ));
+    assert!(should_trigger_fullscreen_confirm(
+      Some(now),
+      now + cooldown,
+      cooldown
+    ));
+    assert!(should_trigger_fullscreen_confirm(
+      Some(now),
+      now + Duration::from_millis(250),
+      cooldown
+    ));
   }
 
   #[test]
