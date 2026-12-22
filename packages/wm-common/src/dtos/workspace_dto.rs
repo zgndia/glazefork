@@ -24,4 +24,5 @@ pub struct WorkspaceDto {
   pub y: i32,
   pub tiling_direction: TilingDirection,
   pub tiling_layout: TilingLayout,
+  pub is_special: bool,
 }

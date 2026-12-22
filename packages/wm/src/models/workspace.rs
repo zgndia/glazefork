@@ -34,6 +34,7 @@ struct WorkspaceInner {
   gaps_config: GapsConfig,
   tiling_direction: TilingDirection,
   tiling_layout: TilingLayout,
+  is_special: bool,
 }
 
 impl Workspace {
@@ -46,6 +47,15 @@ impl Workspace {
     gaps_config: GapsConfig,
     tiling_direction: TilingDirection,
   ) -> Self {
+    Self::new_with_special(config, gaps_config, tiling_direction, false)
+  }
+
+  pub fn new_with_special(
+    config: WorkspaceConfig,
+    gaps_config: GapsConfig,
+    tiling_direction: TilingDirection,
+    is_special: bool,
+  ) -> Self {
     let tiling_layout = config.tiling_layout.clone().unwrap_or_default();
 
     let workspace = WorkspaceInner {
@@ -57,9 +67,15 @@ impl Workspace {
       gaps_config,
       tiling_direction,
       tiling_layout,
+      is_special,
     };
 
     Self(Rc::new(RefCell::new(workspace)))
+  }
+
+  /// Whether this is the special scratchpad workspace.
+  pub fn is_special(&self) -> bool {
+    self.0.borrow().is_special
   }
 
   /// Underlying config for the workspace.
@@ -183,6 +199,7 @@ impl Workspace {
       y: rect.y(),
       tiling_direction: self.tiling_direction(),
       tiling_layout: self.tiling_layout(),
+      is_special: self.is_special(),
     }))
   }
 }

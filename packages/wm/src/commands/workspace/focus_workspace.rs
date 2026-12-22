@@ -138,8 +138,11 @@ pub fn focus_workspace(
       deactivate_workspace(workspace, state)?;
     }
 
-    // Save the currently focused workspace as recent.
-    state.recent_workspace_name = Some(focused_workspace.config().name);
+    // Save the currently focused workspace as recent (never the special
+    // scratchpad workspace).
+    if !focused_workspace.is_special() {
+      state.recent_workspace_name = Some(focused_workspace.config().name);
+    }
     state.pending_sync.queue_cursor_jump();
   }
 

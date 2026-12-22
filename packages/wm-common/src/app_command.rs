@@ -366,6 +366,9 @@ pub struct InvokeFocusCommand {
   pub next_empty_workspace: bool,
 
   #[clap(long)]
+  pub special_workspace: bool,
+
+  #[clap(long)]
   pub urgent_window: bool,
 }
 
@@ -408,6 +411,9 @@ pub struct InvokeMoveCommand {
 
   #[clap(long)]
   pub next_empty_workspace: bool,
+
+  #[clap(long)]
+  pub special_workspace: bool,
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Serialize)]

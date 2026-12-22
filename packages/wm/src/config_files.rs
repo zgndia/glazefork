@@ -148,6 +148,21 @@ fn merge(
     (value, serde_yaml::to_string(&merged)?)
   };
 
+  let special_name = value.special_workspace.name.trim();
+  if special_name.is_empty() {
+    bail!("`special_workspace.name` cannot be empty.");
+  }
+  if value
+    .workspaces
+    .iter()
+    .any(|workspace| workspace.name == special_name)
+  {
+    bail!(
+      "`special_workspace.name` ('{special_name}') conflicts with a \
+       configured workspace."
+    );
+  }
+
   Ok(LoadedConfig {
     value,
     value_str,

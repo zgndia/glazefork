@@ -57,10 +57,13 @@ pub fn activate_workspace(
     TilingDirection::Horizontal
   };
 
-  let workspace = Workspace::new(
+  let is_special =
+    workspace_config.name == config.value.special_workspace.name;
+  let workspace = Workspace::new_with_special(
     workspace_config.clone(),
     config.value.gaps.clone(),
     tiling_direction,
+    is_special,
   );
 
   // Attach the created workspace to the specified monitor.
@@ -91,7 +94,13 @@ fn workspace_config(
   let active_workspaces = state.workspaces();
   let found_config = match workspace_name {
     Some(workspace_name) => {
-      if let Some(cfg) = config
+      if workspace_name == config.value.special_workspace.name
+        && !active_workspaces
+          .iter()
+          .any(|ws| ws.config().name == workspace_name)
+      {
+        Ok(config.special_workspace_config())
+      } else if let Some(cfg) = config
         .inactive_workspace_configs(&active_workspaces)
         .into_iter()
         .find(|config| config.name == workspace_name)

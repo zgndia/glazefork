@@ -415,6 +415,9 @@ impl UserConfig {
 
   pub fn sort_workspaces(&self, workspaces: &mut [Workspace]) {
     workspaces.sort_by_key(|workspace| {
+      if workspace.is_special() {
+        return (3u8, 0, 0u64, String::new());
+      }
       let name = workspace.config().name;
       match self.workspace_config_index(&name) {
         Some(index) => (0u8, index, 0u64, String::new()),
@@ -424,6 +427,19 @@ impl UserConfig {
         },
       }
     });
+  }
+
+  /// Synthesizes the `WorkspaceConfig` for the configured special
+  /// scratchpad workspace.
+  #[must_use]
+  pub fn special_workspace_config(&self) -> WorkspaceConfig {
+    WorkspaceConfig {
+      name: self.value.special_workspace.name.clone(),
+      display_name: self.value.special_workspace.display_name.clone(),
+      bind_to_monitor: None,
+      keep_alive: false,
+      tiling_layout: self.value.special_workspace.tiling_layout.clone(),
+    }
   }
 
   /// Synthesizes a non-persistent config for a dynamic workspace.

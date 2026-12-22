@@ -351,6 +351,20 @@ impl WmState {
       .find(|window| &*window.native() == native_window)
   }
 
+  /// Most recently focused non-special workspace on `monitor`, falling
+  /// back to the global recent workspace.
+  pub fn workspace_before_special(
+    &self,
+    monitor: &Monitor,
+  ) -> Option<String> {
+    monitor
+      .child_focus_order()
+      .find_map(|child| child.as_workspace().cloned())
+      .filter(|workspace| !workspace.is_special())
+      .map(|workspace| workspace.config().name)
+      .or_else(|| self.recent_workspace_name.clone())
+  }
+
   pub fn workspace_by_name(
     &self,
     workspace_name: &str,
@@ -396,37 +410,57 @@ impl WmState {
           .and_then(|name| self.workspace_by_name(name)),
       ),
       WorkspaceTarget::NextActive => {
-        let active_workspaces = self.sorted_workspaces(config);
-        let origin_index = active_workspaces
-          .iter()
-          .position(|workspace| workspace.id() == origin_workspace.id())
-          .context("Failed to get index of given workspace.")?;
-
-        let next_active_workspace = active_workspaces
-          .get(origin_index + 1)
-          .or_else(|| active_workspaces.first());
+        let active_workspaces: Vec<_> = self
+          .sorted_workspaces(config)
+          .into_iter()
+          .filter(|ws| !ws.is_special())
+          .collect();
+        if active_workspaces.is_empty() {
+          return Ok((None, None));
+        }
+        let target = if origin_workspace.is_special() {
+          active_workspaces.first()
+        } else {
+          let origin_index = active_workspaces
+            .iter()
+            .position(|workspace| workspace.id() == origin_workspace.id())
+            .context("Failed to get index of given workspace.")?;
+          active_workspaces
+            .get(origin_index + 1)
+            .or_else(|| active_workspaces.first())
+        };
 
         (
-          next_active_workspace.map(|workspace| workspace.config().name),
-          next_active_workspace.cloned(),
+          target.map(|workspace| workspace.config().name),
+          target.cloned(),
         )
       }
       WorkspaceTarget::PreviousActive => {
-        let active_workspaces = self.sorted_workspaces(config);
-        let origin_index = active_workspaces
-          .iter()
-          .position(|workspace| workspace.id() == origin_workspace.id())
-          .context("Failed to get index of given workspace.")?;
-
-        let prev_active_workspace = active_workspaces.get(
-          origin_index
-            .checked_sub(1)
-            .unwrap_or(active_workspaces.len() - 1),
-        );
+        let active_workspaces: Vec<_> = self
+          .sorted_workspaces(config)
+          .into_iter()
+          .filter(|ws| !ws.is_special())
+          .collect();
+        if active_workspaces.is_empty() {
+          return Ok((None, None));
+        }
+        let target = if origin_workspace.is_special() {
+          active_workspaces.last()
+        } else {
+          let origin_index = active_workspaces
+            .iter()
+            .position(|workspace| workspace.id() == origin_workspace.id())
+            .context("Failed to get index of given workspace.")?;
+          active_workspaces.get(
+            origin_index
+              .checked_sub(1)
+              .unwrap_or(active_workspaces.len() - 1),
+          )
+        };
 
         (
-          prev_active_workspace.map(|workspace| workspace.config().name),
-          prev_active_workspace.cloned(),
+          target.map(|workspace| workspace.config().name),
+          target.cloned(),
         )
       }
       WorkspaceTarget::NextActiveInMonitor => {
@@ -434,22 +468,31 @@ impl WmState {
           .monitor()
           .context("No monitor in workspace")?;
 
-        let mut workspace_in_monitor = monitor.workspaces();
+        let mut workspace_in_monitor: Vec<_> = monitor
+          .workspaces()
+          .into_iter()
+          .filter(|ws| !ws.is_special())
+          .collect();
         config.sort_workspaces(&mut workspace_in_monitor);
+        if workspace_in_monitor.is_empty() {
+          return Ok((None, None));
+        }
 
-        let origin_index = workspace_in_monitor
-          .iter()
-          .position(|workspace| workspace.id() == origin_workspace.id())
-          .context("Failed to get index of give workspace")?;
-
-        let next_active_workspace_in_monitor = workspace_in_monitor
-          .get(origin_index + 1)
-          .or_else(|| workspace_in_monitor.first());
+        let target = if origin_workspace.is_special() {
+          workspace_in_monitor.first()
+        } else {
+          let origin_index = workspace_in_monitor
+            .iter()
+            .position(|workspace| workspace.id() == origin_workspace.id())
+            .context("Failed to get index of give workspace")?;
+          workspace_in_monitor
+            .get(origin_index + 1)
+            .or_else(|| workspace_in_monitor.first())
+        };
 
         (
-          next_active_workspace_in_monitor
-            .map(|workspace| workspace.config().name),
-          next_active_workspace_in_monitor.cloned(),
+          target.map(|workspace| workspace.config().name),
+          target.cloned(),
         )
       }
       WorkspaceTarget::PreviousActiveInMonitor => {
@@ -457,24 +500,33 @@ impl WmState {
           .monitor()
           .context("No monitor in workspace")?;
 
-        let mut workspace_in_monitor = monitor.workspaces();
+        let mut workspace_in_monitor: Vec<_> = monitor
+          .workspaces()
+          .into_iter()
+          .filter(|ws| !ws.is_special())
+          .collect();
         config.sort_workspaces(&mut workspace_in_monitor);
+        if workspace_in_monitor.is_empty() {
+          return Ok((None, None));
+        }
 
-        let origin_index = workspace_in_monitor
-          .iter()
-          .position(|workspace| workspace.id() == origin_workspace.id())
-          .context("Failed to get index of give workspace")?;
-
-        let prev_active_workspace_in_monitor = workspace_in_monitor.get(
-          origin_index
-            .checked_sub(1)
-            .unwrap_or(workspace_in_monitor.len() - 1),
-        );
+        let target = if origin_workspace.is_special() {
+          workspace_in_monitor.last()
+        } else {
+          let origin_index = workspace_in_monitor
+            .iter()
+            .position(|workspace| workspace.id() == origin_workspace.id())
+            .context("Failed to get index of give workspace")?;
+          workspace_in_monitor.get(
+            origin_index
+              .checked_sub(1)
+              .unwrap_or(workspace_in_monitor.len() - 1),
+          )
+        };
 
         (
-          prev_active_workspace_in_monitor
-            .map(|workspace| workspace.config().name),
-          prev_active_workspace_in_monitor.cloned(),
+          target.map(|workspace| workspace.config().name),
+          target.cloned(),
         )
       }
       WorkspaceTarget::Next => {
@@ -487,21 +539,25 @@ impl WmState {
         let mut dynamic: Vec<String> = self
           .sorted_workspaces(config)
           .into_iter()
+          .filter(|ws| !ws.is_special())
           .map(|ws| ws.config().name)
           .filter(|name| config.workspace_config_index(name).is_none())
           .collect();
         names.append(&mut dynamic);
 
-        let origin_name = origin_workspace.config().name.clone();
-        let origin_index = names
-          .iter()
-          .position(|name| name == &origin_name)
-          .context("Failed to get index of given workspace.")?;
-
-        let next_workspace_name = names
-          .get(origin_index + 1)
-          .or_else(|| names.first())
-          .cloned();
+        let next_workspace_name = if origin_workspace.is_special() {
+          names.first().cloned()
+        } else {
+          let origin_name = origin_workspace.config().name.clone();
+          let origin_index = names
+            .iter()
+            .position(|name| name == &origin_name)
+            .context("Failed to get index of given workspace.")?;
+          names
+            .get(origin_index + 1)
+            .or_else(|| names.first())
+            .cloned()
+        };
 
         let next_workspace = next_workspace_name
           .as_ref()
@@ -519,20 +575,24 @@ impl WmState {
         let mut dynamic: Vec<String> = self
           .sorted_workspaces(config)
           .into_iter()
+          .filter(|ws| !ws.is_special())
           .map(|ws| ws.config().name)
           .filter(|name| config.workspace_config_index(name).is_none())
           .collect();
         names.append(&mut dynamic);
 
-        let origin_name = origin_workspace.config().name.clone();
-        let origin_index = names
-          .iter()
-          .position(|name| name == &origin_name)
-          .context("Failed to get index of given workspace.")?;
-
-        let previous_workspace_name = names
-          .get(origin_index.checked_sub(1).unwrap_or(names.len() - 1))
-          .cloned();
+        let previous_workspace_name = if origin_workspace.is_special() {
+          names.last().cloned()
+        } else {
+          let origin_name = origin_workspace.config().name.clone();
+          let origin_index = names
+            .iter()
+            .position(|name| name == &origin_name)
+            .context("Failed to get index of given workspace.")?;
+          names
+            .get(origin_index.checked_sub(1).unwrap_or(names.len() - 1))
+            .cloned()
+        };
 
         let previous_workspace = previous_workspace_name
           .as_ref()
@@ -544,7 +604,11 @@ impl WmState {
         if !origin_workspace.has_children() {
           (None, None)
         } else {
-          let active_workspaces = self.sorted_workspaces(config);
+          let active_workspaces: Vec<_> = self
+            .sorted_workspaces(config)
+            .into_iter()
+            .filter(|ws| !ws.is_special())
+            .collect();
           let origin_monitor_id =
             origin_workspace.monitor().map(|monitor| monitor.id());
 

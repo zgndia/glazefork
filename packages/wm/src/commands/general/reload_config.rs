@@ -102,6 +102,18 @@ fn update_workspace_configs(
   for workspace in &workspaces {
     let monitor = workspace.monitor().context("No monitor.")?;
 
+    if workspace.is_special() {
+      let special_config = config.special_workspace_config();
+      if special_config != workspace.config() {
+        workspace.set_config(special_config);
+        sort_workspaces(&monitor, config)?;
+        state.emit_event(WmEvent::WorkspaceUpdated {
+          updated_workspace: workspace.to_dto()?,
+        });
+      }
+      continue;
+    }
+
     let workspace_config = config
       .value
       .workspaces

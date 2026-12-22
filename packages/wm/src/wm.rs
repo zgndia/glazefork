@@ -32,7 +32,8 @@ use crate::{
       WindowPositionTarget,
     },
     workspace::{
-      focus_workspace, move_workspace_in_direction,
+      focus_special_workspace, focus_workspace,
+      move_window_to_special_workspace, move_workspace_in_direction,
       update_workspace_config,
     },
   },
@@ -337,6 +338,10 @@ impl WindowManager {
           focus_workspace(WorkspaceTarget::NextEmpty, state, config)?;
         }
 
+        if args.special_workspace {
+          focus_special_workspace(state, config)?;
+        }
+
         if args.urgent_window {
           focus_urgent_window(state, config)?;
         }
@@ -444,11 +449,15 @@ impl WindowManager {
 
             if args.next_empty_workspace {
               move_window_to_workspace(
-                window,
+                window.clone(),
                 WorkspaceTarget::NextEmpty,
                 state,
                 config,
               )?;
+            }
+
+            if args.special_workspace {
+              move_window_to_special_workspace(window, state, config)?;
             }
             Ok(())
           }

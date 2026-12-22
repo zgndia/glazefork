@@ -13,6 +13,12 @@ pub fn update_workspace_config(
   config: &UserConfig,
   new_config: &InvokeUpdateWorkspaceConfig,
 ) -> anyhow::Result<()> {
+  if workspace.is_special() {
+    anyhow::bail!(
+      "Cannot update the special workspace via command; edit `special_workspace` in config instead."
+    );
+  }
+
   let current_config = workspace.config();
 
   // Validate the workspace name change.

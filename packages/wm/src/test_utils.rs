@@ -235,6 +235,7 @@ impl Workspace {
     #[builder(default = GapsConfig::default())] gaps_config: GapsConfig,
     #[builder(default = vec![])] tiling_containers: Vec<TilingContainer>,
     #[builder(default = vec![])] non_tiling_windows: Vec<NonTilingWindow>,
+    #[builder(default = false)] is_special: bool,
   ) -> Self {
     let config = WorkspaceConfig {
       name,
@@ -244,7 +245,12 @@ impl Workspace {
       tiling_layout: None,
     };
 
-    let workspace = Self::new(config, gaps_config, tiling_direction);
+    let workspace = Self::new_with_special(
+      config,
+      gaps_config,
+      tiling_direction,
+      is_special,
+    );
 
     for child in tiling_containers {
       attach_container(&child.into(), &workspace.clone().into(), None)

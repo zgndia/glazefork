@@ -18,6 +18,31 @@ pub struct ParsedConfig {
   pub window_effects: WindowEffectsConfig,
   pub window_rules: Vec<WindowRuleConfig>,
   pub workspaces: Vec<WorkspaceConfig>,
+  pub special_workspace: SpecialWorkspaceConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct SpecialWorkspaceConfig {
+  /// Name used to address the special scratchpad workspace (must not
+  /// collide with any entry in `workspaces`).
+  pub name: String,
+
+  /// Optional label shown by status bars.
+  pub display_name: Option<String>,
+
+  /// Initial tiling layout for the special workspace.
+  pub tiling_layout: Option<TilingLayout>,
+}
+
+impl Default for SpecialWorkspaceConfig {
+  fn default() -> Self {
+    Self {
+      name: "special".to_string(),
+      display_name: None,
+      tiling_layout: None,
+    }
+  }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
