@@ -2295,7 +2295,8 @@ fn apply_window_effects(
     let skip_unchanged_corner = !is_fs
       && !force_all_effects
       && focused_corner == other_corner
-      && window.display_state() == DisplayState::Shown;
+      && window.display_state() == DisplayState::Shown
+      && window.has_applied_corner_style();
     if !skip_unchanged_corner {
       apply_corner_effect(window, is_fs, effect_config);
     }
@@ -2350,16 +2351,30 @@ fn apply_hide_title_bar_effect(
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_corner_style(
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CornerAction {
+  Skip,
+  Apply(CornerStyle),
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_corner_action(
   is_fullscreen_or_borderless: bool,
   effect_config: &WindowEffectConfig,
-) -> CornerStyle {
+  has_applied_corner_style: bool,
+) -> CornerAction {
   if is_fullscreen_or_borderless {
-    CornerStyle::Square
+    if has_applied_corner_style {
+      CornerAction::Apply(CornerStyle::Square)
+    } else {
+      CornerAction::Skip
+    }
   } else if effect_config.corner_style.enabled {
-    effect_config.corner_style.style.clone()
+    CornerAction::Apply(effect_config.corner_style.style.clone())
+  } else if has_applied_corner_style {
+    CornerAction::Apply(CornerStyle::Default)
   } else {
-    CornerStyle::Default
+    CornerAction::Skip
   }
 }
 
@@ -2369,10 +2384,20 @@ fn apply_corner_effect(
   is_fullscreen_or_borderless: bool,
   effect_config: &WindowEffectConfig,
 ) {
-  let corner_style =
-    resolve_corner_style(is_fullscreen_or_borderless, effect_config);
-
-  _ = window.native().set_corner_style(&corner_style);
+  match resolve_corner_action(
+    is_fullscreen_or_borderless,
+    effect_config,
+    window.has_applied_corner_style(),
+  ) {
+    CornerAction::Skip => {}
+    CornerAction::Apply(corner_style) => {
+      _ = window.native().set_corner_style(&corner_style);
+      window.set_has_applied_corner_style(matches!(
+        corner_style,
+        CornerStyle::Rounded | CornerStyle::SmallRounded
+      ));
+    }
+  }
 }
 
 /// Returns whether a window outer frame and style match a borderless
@@ -2712,13 +2737,13 @@ mod tests {
     accordion_slide_order, accordion_slide_step,
     is_borderless_fullscreen_frame, is_window_leaving_fullscreen,
     outer_to_visible_rect, plan_initial_placement_animation,
-    plan_move_animation, resolve_corner_style, resolve_proxy_border_color,
-    resolve_transparency_action, should_animate_transparency_transition,
-    should_send_frame_changed, should_settle_initial_placement,
-    should_skip_borderless_reposition, should_skip_transparency,
-    should_use_proxy_move, stacked_z_orders,
+    plan_move_animation, resolve_corner_action,
+    resolve_proxy_border_color, resolve_transparency_action,
+    should_animate_transparency_transition, should_send_frame_changed,
+    should_settle_initial_placement, should_skip_borderless_reposition,
+    should_skip_transparency, should_use_proxy_move, stacked_z_orders,
     workspace_has_active_fullscreen, workspace_has_fullscreen,
-    TransparencyAction,
+    CornerAction, TransparencyAction,
   };
   use crate::{
     models::{TilingWindow, Workspace},
@@ -3479,7 +3504,22 @@ mod tests {
   }
 
   #[test]
-  fn uses_square_corners_for_fullscreen_and_borderless_windows() {
+  fn applied_corner_style_flag_survives_tiling_state_conversions() {
+    let tiling = TilingWindow::mock().call();
+    tiling.set_has_applied_corner_style(true);
+
+    let floating = tiling.to_non_tiling(
+      WindowState::Floating(FloatingStateConfig::default()),
+      None,
+    );
+    assert!(floating.has_applied_corner_style());
+
+    let back_to_tiling = floating.to_tiling(GapsConfig::default());
+    assert!(back_to_tiling.has_applied_corner_style());
+  }
+
+  #[test]
+  fn resolves_corner_action_without_mutating_untouched_fullscreen() {
     let temp_config = std::env::temp_dir().join(format!(
       "glazewm-test-corners-{}.yaml",
       uuid::Uuid::new_v4()
@@ -3492,12 +3532,40 @@ mod tests {
     focused.corner_style.enabled = true;
     focused.corner_style.style = CornerStyle::Rounded;
 
-    assert_eq!(resolve_corner_style(true, focused), CornerStyle::Square);
-    assert_eq!(resolve_corner_style(false, focused), CornerStyle::Rounded);
+    assert_eq!(
+      resolve_corner_action(true, focused, false),
+      CornerAction::Skip
+    );
+    assert_eq!(
+      resolve_corner_action(true, focused, true),
+      CornerAction::Apply(CornerStyle::Square)
+    );
+    assert_eq!(
+      resolve_corner_action(false, focused, false),
+      CornerAction::Apply(CornerStyle::Rounded)
+    );
+    assert_eq!(
+      resolve_corner_action(false, focused, true),
+      CornerAction::Apply(CornerStyle::Rounded)
+    );
 
     focused.corner_style.enabled = false;
-    assert_eq!(resolve_corner_style(true, focused), CornerStyle::Square);
-    assert_eq!(resolve_corner_style(false, focused), CornerStyle::Default);
+    assert_eq!(
+      resolve_corner_action(true, focused, false),
+      CornerAction::Skip
+    );
+    assert_eq!(
+      resolve_corner_action(true, focused, true),
+      CornerAction::Apply(CornerStyle::Square)
+    );
+    assert_eq!(
+      resolve_corner_action(false, focused, false),
+      CornerAction::Skip
+    );
+    assert_eq!(
+      resolve_corner_action(false, focused, true),
+      CornerAction::Apply(CornerStyle::Default)
+    );
   }
 
   #[test]

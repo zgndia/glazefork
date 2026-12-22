@@ -166,6 +166,12 @@ pub trait WindowGetters: CommonGetters {
 
   fn set_has_applied_transparency(&self, has_applied_transparency: bool);
 
+  // LINT: `has_applied_corner_style` is only used on Windows.
+  #[allow(unused)]
+  fn has_applied_corner_style(&self) -> bool;
+
+  fn set_has_applied_corner_style(&self, has_applied_corner_style: bool);
+
   // LINT: `has_marked_fullscreen` is only used on Windows.
   #[allow(unused)]
   fn has_marked_fullscreen(&self) -> bool;
@@ -208,8 +214,8 @@ pub trait WindowGetters: CommonGetters {
 /// Expects that the struct has a wrapping `RefCell` containing a struct
 /// with a `state`, `prev_state`, `native`, `has_pending_dpi_adjustment`,
 /// `has_pending_initial_placement`, `has_applied_transparency`,
-/// `has_marked_fullscreen`, `border_delta`, `display_state`, and a
-/// `done_window_rules` field.
+/// `has_applied_corner_style`, `has_marked_fullscreen`, `border_delta`,
+/// `display_state`, and a `done_window_rules` field.
 #[macro_export]
 macro_rules! impl_window_getters {
   ($struct_name:ident) => {
@@ -290,6 +296,20 @@ macro_rules! impl_window_getters {
       ) {
         self.0.borrow_mut().has_applied_transparency =
           has_applied_transparency;
+      }
+
+      // LINT: `has_applied_corner_style` is only used on Windows.
+      #[allow(unused)]
+      fn has_applied_corner_style(&self) -> bool {
+        self.0.borrow().has_applied_corner_style
+      }
+
+      fn set_has_applied_corner_style(
+        &self,
+        has_applied_corner_style: bool,
+      ) {
+        self.0.borrow_mut().has_applied_corner_style =
+          has_applied_corner_style;
       }
 
       // LINT: `has_marked_fullscreen` is only used on Windows.

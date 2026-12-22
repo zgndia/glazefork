@@ -45,6 +45,7 @@ struct TilingWindowInner {
   has_pending_dpi_adjustment: bool,
   has_pending_initial_placement: bool,
   has_applied_transparency: bool,
+  has_applied_corner_style: bool,
   has_marked_fullscreen: bool,
   floating_placement: Rect,
   has_custom_floating_placement: bool,
@@ -82,6 +83,7 @@ impl TilingWindow {
       has_pending_dpi_adjustment: false,
       has_pending_initial_placement: false,
       has_applied_transparency: false,
+      has_applied_corner_style: false,
       has_marked_fullscreen: false,
       floating_placement,
       has_custom_floating_placement,
@@ -116,6 +118,8 @@ impl TilingWindow {
     );
     non_tiling
       .set_has_applied_transparency(self.has_applied_transparency());
+    non_tiling
+      .set_has_applied_corner_style(self.has_applied_corner_style());
     non_tiling.set_has_marked_fullscreen(self.has_marked_fullscreen());
     non_tiling
   }
