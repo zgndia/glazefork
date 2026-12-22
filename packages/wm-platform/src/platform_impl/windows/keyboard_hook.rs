@@ -161,11 +161,21 @@ impl KeyboardHook {
     // Get struct with the keyboard input event.
     let input = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
 
+    // Pass through synthetic modifier-masking taps sent by `grab_hook`.
+    if input.dwExtraInfo == super::grab_hook::SENT_KEY_MARKER {
+      return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     let key_code = KeyCode(input.vkCode as u16);
     #[allow(clippy::cast_possible_truncation)]
     let is_keypress =
       wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+
+    // Allow Escape during an active grab gesture to cancel it cleanly.
+    if super::grab_hook::takes_key(key_code.0, is_keypress) {
+      return LRESULT(1);
+    }
 
     let Ok(key) = Key::try_from(key_code) else {
       return unsafe { CallNextHookEx(None, code, wparam, lparam) };

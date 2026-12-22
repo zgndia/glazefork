@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use wm_platform::{
-  Color, CornerStyle, Key, Keybinding, LengthValue, OpacityValue,
-  RectDelta,
+  Color, CornerStyle, GrabModifier, Key, Keybinding, LengthValue,
+  OpacityValue, RectDelta,
 };
 
 use crate::{app_command::InvokeCommand, AnimationEasing, TilingLayout};
@@ -315,6 +315,17 @@ pub struct GeneralConfig {
   /// Whether workspaces can be created on demand beyond those declared in
   /// `workspaces` and removed once empty.
   pub dynamic_workspaces: bool,
+
+  /// Hold modifier + left-drag anywhere on a window to move and re-tile
+  /// it (move-only; no resizing).
+  pub grab_and_move: GrabAndMoveConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct GrabAndMoveConfig {
+  pub enabled: bool,
+  pub modifier: GrabModifier,
 }
 
 impl Default for GeneralConfig {
@@ -338,6 +349,7 @@ impl Default for GeneralConfig {
       },
       show_all_in_taskbar: false,
       dynamic_workspaces: false,
+      grab_and_move: GrabAndMoveConfig::default(),
     }
   }
 }
@@ -758,5 +770,26 @@ mod tests {
     assert!(workspace_switch.enabled);
     assert_eq!(workspace_switch.accordion_stagger_ms, 200);
     assert!(!parse("gaps: {}").animations.workspace_switch.enabled);
+  }
+
+  #[test]
+  fn parses_grab_and_move_modifiers() {
+    use wm_platform::GrabModifier;
+
+    let def = parse("general: {}");
+    assert!(!def.general.grab_and_move.enabled);
+    assert_eq!(def.general.grab_and_move.modifier, GrabModifier::Lwin);
+
+    let lwin = parse(
+      "general:\n  grab_and_move:\n    enabled: true\n    modifier: 'lwin'\n",
+    );
+    assert!(lwin.general.grab_and_move.enabled);
+    assert_eq!(lwin.general.grab_and_move.modifier, GrabModifier::Lwin);
+
+    let win = parse("general:\n  grab_and_move:\n    modifier: 'win'\n");
+    assert_eq!(win.general.grab_and_move.modifier, GrabModifier::Win);
+
+    let alt = parse("general:\n  grab_and_move:\n    modifier: 'alt'\n");
+    assert_eq!(alt.general.grab_and_move.modifier, GrabModifier::Alt);
   }
 }

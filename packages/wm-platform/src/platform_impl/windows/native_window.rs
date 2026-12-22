@@ -5,7 +5,7 @@ use tracing::warn;
 use windows::{
   core::PWSTR,
   Win32::{
-    Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT},
+    Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT},
     Graphics::{
       Dwm::{
         DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
@@ -18,8 +18,13 @@ use windows::{
         RDW_INVALIDATE,
       },
     },
+    Security::{
+      GetTokenInformation, TokenElevation, TokenUIAccess,
+      TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    },
     System::Threading::{
-      OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+      GetCurrentProcess, OpenProcess, OpenProcessToken,
+      QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
       PROCESS_QUERY_LIMITED_INFORMATION,
     },
     UI::{
@@ -402,6 +407,36 @@ impl NativeWindow {
     is_shown
       && self.is_cloaked().unwrap_or(false)
       && Self::new(owner.0).is_cloaked().unwrap_or(false)
+  }
+
+  /// Implements [`NativeWindowWindowsExt::is_out_of_reach`].
+  pub(crate) fn is_out_of_reach(&self) -> bool {
+    static WM_HAS_REACH: std::sync::OnceLock<bool> =
+      std::sync::OnceLock::new();
+    let wm_has_reach = *WM_HAS_REACH.get_or_init(|| {
+      let process = unsafe { GetCurrentProcess() };
+      token_flag(process, TokenElevation) == Some(true)
+        || token_flag(process, TokenUIAccess) == Some(true)
+    });
+
+    if wm_has_reach {
+      return false;
+    }
+
+    let mut process_id = 0u32;
+    unsafe {
+      GetWindowThreadProcessId(self.hwnd(), Some(&raw mut process_id));
+    }
+
+    let Ok(process) = (unsafe {
+      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id)
+    }) else {
+      return true;
+    };
+
+    let is_elevated = token_flag(process, TokenElevation);
+    let _ = unsafe { CloseHandle(process) };
+    is_elevated != Some(false)
   }
 
   /// Implements [`NativeWindowWindowsExt::has_window_style`].
@@ -1031,6 +1066,30 @@ fn desktop_window() -> NativeWindow {
   };
 
   NativeWindow::new(handle.0)
+}
+
+fn token_flag(
+  process: HANDLE,
+  class: TOKEN_INFORMATION_CLASS,
+) -> Option<bool> {
+  let mut token = HANDLE::default();
+  unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }
+    .ok()?;
+
+  let mut value = 0u32;
+  let mut length = 0u32;
+  #[allow(clippy::cast_possible_truncation)]
+  let result = unsafe {
+    GetTokenInformation(
+      token,
+      class,
+      Some((&raw mut value).cast()),
+      std::mem::size_of::<u32>() as u32,
+      &raw mut length,
+    )
+  };
+  let _ = unsafe { CloseHandle(token) };
+  result.ok().map(|()| value != 0)
 }
 
 const MAX_OWNER_WALK: usize = 32;

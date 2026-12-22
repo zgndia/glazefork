@@ -24,9 +24,9 @@ use wm_common::{AppCommand, InvokeCommand, Verbosity, WmEvent};
 #[cfg(target_os = "macos")]
 use wm_platform::DispatcherExtMacOs;
 use wm_platform::{
-  Dispatcher, DisplayListener, EventLoop, KeybindingListener,
-  MouseEventKind, MouseListener, PlatformEvent, SingleInstance,
-  WindowListener,
+  Dispatcher, DisplayListener, EventLoop, GrabListener,
+  KeybindingListener, MouseEventKind, MouseListener, PlatformEvent,
+  SingleInstance, WindowListener,
 };
 
 use crate::{
@@ -39,6 +39,7 @@ mod commands;
 mod config_files;
 mod events;
 mod focus_requests;
+mod grab;
 mod ipc_server;
 mod models;
 mod pending_sync;
@@ -186,6 +187,15 @@ async fn start_wm(
     dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
   }
 
+  let mut grab_listener = GrabListener::new();
+  grab_listener.configure(grab::settings(&config));
+  grab_listener.arm(!wm.state.is_paused);
+  if let Err(err) =
+    grab::sync_listener(&grab_listener, &mut wm.state, &config)
+  {
+    tracing::warn!("Failed to sync grab listener: {err:?}");
+  }
+
   // Create an interval for periodically cleaning up invalid windows.
   let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
   cleanup_interval
@@ -208,6 +218,23 @@ async fn start_wm(
       Some(event) = mouse_listener.next_event() => {
         tracing::debug!("Received mouse event: {:?}", event);
         wm.process_event(PlatformEvent::Mouse(event), &mut config)
+      },
+      Some(event) = grab_listener.next_event() => {
+        tracing::debug!("Received grab event: {:?}", event);
+        let res = grab::handle_grab_event(
+          event,
+          &grab_listener,
+          &mut wm.state,
+          &config,
+        );
+        if res.is_ok()
+          && !wm.state.is_paused
+          && wm.state.pending_sync.has_changes()
+        {
+          crate::commands::general::platform_sync(&mut wm.state, &config)
+        } else {
+          res
+        }
       },
       Some(event) = window_listener.next_event() => {
         tracing::debug!("Received window event: {:?}", event);
@@ -253,6 +280,11 @@ async fn start_wm(
         // Disable mouse listener when the WM is paused.
         if let WmEvent::PauseChanged { is_paused } = wm_event {
           let _ = mouse_listener.enable(!is_paused);
+          grab_listener.arm(!is_paused);
+        }
+
+        if matches!(wm_event, WmEvent::UserConfigChanged { .. }) {
+          grab_listener.configure(grab::settings(&config));
         }
 
         // Update keybinding and mouse listeners on config changes.
@@ -296,6 +328,20 @@ async fn start_wm(
     if let Err(err) = res {
       tracing::error!("{:?}", err);
       dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
+    }
+
+    if let Err(err) =
+      grab::sync_listener(&grab_listener, &mut wm.state, &config)
+    {
+      tracing::warn!("Failed to sync grab listener: {err:?}");
+    }
+    if !wm.state.is_paused && wm.state.pending_sync.has_changes() {
+      if let Err(err) =
+        crate::commands::general::platform_sync(&mut wm.state, &config)
+      {
+        tracing::error!("{:?}", err);
+        dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
+      }
     }
   }
 

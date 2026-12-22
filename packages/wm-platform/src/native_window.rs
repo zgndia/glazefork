@@ -238,6 +238,14 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn is_cloaked_by_owner(&self) -> bool;
 
+  /// Whether the target window belongs to a higher-privilege process than
+  /// the WM (e.g. elevated window while WM is unelevated).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_out_of_reach(&self) -> bool;
+
   /// Whether the window has the given window style flag(s) set.
   ///
   /// # Platform-specific
@@ -463,6 +471,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn is_cloaked_by_owner(&self) -> bool {
     self.inner.is_cloaked_by_owner()
+  }
+
+  fn is_out_of_reach(&self) -> bool {
+    self.inner.is_out_of_reach()
   }
 
   fn has_window_style(&self, style: WINDOW_STYLE) -> bool {

@@ -34,6 +34,15 @@ pub fn handle_window_moved_or_resized_end(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  handle_window_moved_or_resized_end_at(window, None, state, config)
+}
+
+pub fn handle_window_moved_or_resized_end_at(
+  window: &WindowContainer,
+  drop_point: Option<&Point>,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
   let Some(active_drag) = window.active_drag() else {
     return Ok(());
   };
@@ -109,7 +118,8 @@ pub fn handle_window_moved_or_resized_end(
       } else {
         // Window is a temporary floating window that should be
         // reverted back to tiling.
-        let window = drop_as_tiling_window(window, state, config)?;
+        let window =
+          drop_as_tiling_window(window, drop_point, state, config)?;
         window.set_active_drag(None);
       }
     }
@@ -151,6 +161,7 @@ pub fn handle_window_moved_or_resized_end(
 #[allow(clippy::too_many_lines)]
 fn drop_as_tiling_window(
   moved_window: &NonTilingWindow,
+  drop_point: Option<&Point>,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<WindowContainer> {
@@ -159,7 +170,10 @@ fn drop_as_tiling_window(
     moved_window.as_window_container()?
   );
 
-  let mouse_pos = state.dispatcher.cursor_position()?;
+  let mouse_pos = match drop_point {
+    Some(point) => point.clone(),
+    None => state.dispatcher.cursor_position()?,
+  };
   let mouse_workspace = state
     .monitor_at_point(&mouse_pos)
     .and_then(|monitor| monitor.displayed_workspace())

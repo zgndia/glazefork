@@ -77,6 +77,9 @@ pub struct WmState {
   /// Windows the WM asked the OS to focus, awaiting their focus event.
   pub focus_requests: crate::focus_requests::FocusRequests,
 
+  /// State for move-only `grab_and_move` gestures.
+  pub grab: crate::grab::GrabState,
+
   /// Whether the initial state has been populated.
   has_initialized: bool,
 
@@ -107,6 +110,7 @@ impl WmState {
       is_paused: false,
       is_focus_synced: false,
       focus_requests: crate::focus_requests::FocusRequests::default(),
+      grab: crate::grab::GrabState::default(),
       has_initialized: false,
       event_tx,
       exit_tx,
