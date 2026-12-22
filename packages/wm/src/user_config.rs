@@ -82,40 +82,8 @@ impl UserConfig {
       Self::create_sample(config_path)?;
     }
 
-    let config_str = fs::read_to_string(config_path)
-      .context("Unable to read config file.")?;
-
-    // TODO: Improve error formatting of serde_yaml errors. Something
-    // similar to https://github.com/AlexanderThaller/format_serde_error
-    let (config_value, unknown_keys) = Self::parse(&config_str)?;
-    for key in unknown_keys {
-      tracing::warn!(
-        "Ignoring unknown config key `{key}` in {}.",
-        config_path.display()
-      );
-    }
-
-    Ok((config_value, config_str))
-  }
-
-  /// Parses YAML config text and collects any unknown keys (excluding
-  /// `window_layouts`, which is consumed by `auto_layout.py`).
-  fn parse(
-    config_str: &str,
-  ) -> anyhow::Result<(ParsedConfig, Vec<String>)> {
-    let mut unknown_keys = Vec::new();
-    let config_value = serde_ignored::deserialize(
-      serde_yaml::Deserializer::from_str(config_str),
-      |path| {
-        let path = path.to_string();
-        if path != "window_layouts" && !path.starts_with("window_layouts.")
-        {
-          unknown_keys.push(path);
-        }
-      },
-    )?;
-
-    Ok((config_value, unknown_keys))
+    let loaded = crate::config_files::load(config_path)?;
+    Ok((loaded.value, loaded.value_str))
   }
 
   /// Initializes a new config file from the sample config resource.
@@ -496,26 +464,5 @@ mod tests {
   #[test]
   fn sample_config_with_zebar_is_unchanged() {
     assert_eq!(UserConfig::sample_config(true), SAMPLE_CONFIG);
-  }
-
-  #[test]
-  fn parse_warns_on_unknown_keys_but_allows_window_layouts() {
-    let yaml = r"
-general:
-  focus_follows_cursor: false
-  not_a_real_key: true
-window_layouts:
-  '1':
-    direction: 'horizontal'
-    rules:
-      - executable: 'zen.exe'
-        process_name: 'zen'
-        col: 0
-        row: 0
-        width_pct: 100
-        height_pct: 100
-";
-    let (_, unknown) = UserConfig::parse(yaml).expect("parse");
-    assert_eq!(unknown, vec!["general.not_a_real_key".to_string()]);
   }
 }

@@ -36,6 +36,7 @@ use crate::{
 
 mod animations;
 mod commands;
+mod config_files;
 mod events;
 mod focus_requests;
 mod ipc_server;
