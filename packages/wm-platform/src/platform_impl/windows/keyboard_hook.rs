@@ -172,6 +172,8 @@ impl KeyboardHook {
     let is_keypress =
       wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
 
+    super::grab_hook::mask_on_release(key_code.0, is_keypress);
+
     // Allow Escape during an active grab gesture to cancel it cleanly.
     if super::grab_hook::takes_key(key_code.0, is_keypress) {
       return LRESULT(1);

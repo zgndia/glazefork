@@ -63,6 +63,10 @@ const CURSOR_WIN_SIZE: i32 = 256;
 
 static GESTURE_THREAD: AtomicU32 = AtomicU32::new(0);
 static ESCAPE_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Set when a grab began with a modifier held, so that the modifier's
+/// release gets masked too (see [`mask_on_release`]).
+static MASK_ON_RELEASE: AtomicBool = AtomicBool::new(false);
 static CURSOR_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
 thread_local! {
@@ -356,6 +360,24 @@ impl Drop for GrabHook {
   }
 }
 
+/// Called by the keyboard hook for every key event. Right before the
+/// release of a modifier that was held during a grab reaches the OS, taps
+/// an unassigned key so that the release doesn't open the Start menu (or
+/// the menu bar for Alt).
+pub(crate) fn mask_on_release(vk: u16, is_keypress: bool) {
+  if is_keypress
+    || ![VK_LWIN, VK_RWIN, VK_LMENU, VK_RMENU]
+      .iter()
+      .any(|key| key.0 == vk)
+  {
+    return;
+  }
+
+  if MASK_ON_RELEASE.swap(false, Ordering::Relaxed) {
+    mask_modifier_release();
+  }
+}
+
 /// Returns whether the keyboard hook should swallow `vk` (Escape cancels
 /// an active grab gesture).
 pub(crate) fn takes_key(vk: u16, is_keypress: bool) -> bool {
@@ -520,6 +542,7 @@ impl HookState {
     // Prevent releasing `lwin` (or `alt`) from opening the Start Menu or
     // menu bar once the mouse press is swallowed.
     mask_modifiers_later();
+    MASK_ON_RELEASE.store(true, Ordering::Relaxed);
     true
   }
 
