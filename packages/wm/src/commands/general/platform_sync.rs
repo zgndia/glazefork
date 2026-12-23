@@ -277,6 +277,12 @@ fn sync_focus(
   // triggered.
   let result = if let Some(window) = native_window {
     tracing::info!("Setting focus to window: {window}");
+    #[cfg(target_os = "windows")]
+    if !window.native().is_foreground() {
+      state
+        .focus_requests
+        .record(window.native().id(), std::time::Instant::now());
+    }
     window.native().focus()
   } else {
     tracing::info!("Setting focus to the desktop window.");

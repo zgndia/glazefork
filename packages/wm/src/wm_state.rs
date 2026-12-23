@@ -74,6 +74,9 @@ pub struct WmState {
   /// Whether the OS focused window is the same as the WM focused window.
   pub is_focus_synced: bool,
 
+  /// Windows the WM asked the OS to focus, awaiting their focus event.
+  pub focus_requests: crate::focus_requests::FocusRequests,
+
   /// Whether the initial state has been populated.
   has_initialized: bool,
 
@@ -103,6 +106,7 @@ impl WmState {
       ignored_windows: Vec::new(),
       is_paused: false,
       is_focus_synced: false,
+      focus_requests: crate::focus_requests::FocusRequests::default(),
       has_initialized: false,
       event_tx,
       exit_tx,

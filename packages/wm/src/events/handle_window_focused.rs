@@ -4,6 +4,8 @@ use tracing::info;
 use wm_common::WindowState;
 use wm_common::{DisplayState, WindowRuleEvent, WmEvent};
 use wm_platform::NativeWindow;
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 
 #[cfg(target_os = "windows")]
 use crate::{
@@ -66,6 +68,33 @@ pub fn handle_window_focused(
     Ok(window) => *window.native() == *native_window,
     _ => native_window.is_desktop_window().unwrap_or(false),
   };
+
+  // Ignore stale echoes of earlier WM focus requests when the WM has
+  // already moved focus elsewhere.
+  let now = std::time::Instant::now();
+  let is_own_request = state.focus_requests.take(native_window.id(), now);
+  if is_own_request
+    && found_window
+      .as_ref()
+      .is_some_and(|w| w.id() != focused_container.id())
+  {
+    return Ok(());
+  }
+
+  // If the owner of our pending focus target took focus before the
+  // target's activation event landed, re-focus the target instead of
+  // treating it as the user clicking the owner.
+  #[cfg(target_os = "windows")]
+  if let Ok(target) = focused_container.as_window_container() {
+    let native_target = target.native();
+    if native_target.owner_window_id() == Some(native_window.id())
+      && state.focus_requests.is_pending(native_target.id(), now)
+    {
+      info!("Focus went to the owner of {target}, focusing it again.");
+      state.pending_sync.queue_focus_change();
+      return Ok(());
+    }
+  }
 
   // Handle overriding focus on close/minimize. After a window is closed
   // or minimized, the OS or the closed application might automatically
