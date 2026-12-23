@@ -1,6 +1,6 @@
 <div align="center">
 
-> Fork of [`glzr-io/glazewm`](https://github.com/glzr-io/glazewm) (`main` @ `5709ad0a`) — branch `custom/animated` (47 commits ahead of upstream).
+> Fork of [`glzr-io/glazewm`](https://github.com/glzr-io/glazewm) (`main` @ `5709ad0a`) — branch `custom/animated`.
 
   <br>
   <img src="./resources/assets/logo.svg" width="230" alt="GlazeWM logo" />
@@ -29,7 +29,7 @@ This fork builds on upstream [GlazeWM](https://github.com/glzr-io/glazewm) (GPL-
 
 ## Changes vs Upstream
 
-Everything below summarizes the 47 commits on `custom/animated` relative to upstream `glzr-io/glazewm` `main` (`5709ad0a`).
+Everything below summarizes the changes on `custom/animated` relative to upstream `glzr-io/glazewm` `main` (`5709ad0a`).
 
 ### Animations & Visual Transitions
 
