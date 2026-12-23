@@ -328,6 +328,10 @@ impl WindowManager {
           )?;
         }
 
+        if args.next_empty_workspace {
+          focus_workspace(WorkspaceTarget::NextEmpty, state, config)?;
+        }
+
         Ok(())
       }
       InvokeCommand::Ignore => {
@@ -422,8 +426,17 @@ impl WindowManager {
 
             if args.prev_active_workspace_on_monitor {
               move_window_to_workspace(
-                window,
+                window.clone(),
                 WorkspaceTarget::PreviousActiveInMonitor,
+                state,
+                config,
+              )?;
+            }
+
+            if args.next_empty_workspace {
+              move_window_to_workspace(
+                window,
+                WorkspaceTarget::NextEmpty,
                 state,
                 config,
               )?;

@@ -108,6 +108,10 @@ fn update_workspace_configs(
       .iter()
       .find(|config| config.name == workspace.config().name)
       .or_else(|| {
+        // Preserve active dynamic workspaces across config reloads.
+        if config.value.general.dynamic_workspaces {
+          return None;
+        }
         // When the workspace config is not found, the current name of the
         // workspace has been removed. So, we reassign the first suitable
         // workspace config to the workspace.
@@ -115,6 +119,12 @@ fn update_workspace_configs(
           .workspace_config_for_monitor(&monitor, &workspaces)
           .or_else(|| config.next_inactive_workspace_config(&workspaces))
       });
+
+    if workspace_config.is_none()
+      && config.value.general.dynamic_workspaces
+    {
+      continue;
+    }
 
     match workspace_config {
       None => {

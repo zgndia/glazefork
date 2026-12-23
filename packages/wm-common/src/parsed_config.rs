@@ -286,6 +286,10 @@ pub struct GeneralConfig {
 
   /// Affects which windows get shown in the native Windows taskbar.
   pub show_all_in_taskbar: bool,
+
+  /// Whether workspaces can be created on demand beyond those declared in
+  /// `workspaces` and removed once empty.
+  pub dynamic_workspaces: bool,
 }
 
 impl Default for GeneralConfig {
@@ -308,6 +312,7 @@ impl Default for GeneralConfig {
         }
       },
       show_all_in_taskbar: false,
+      dynamic_workspaces: false,
     }
   }
 }

@@ -9,6 +9,7 @@ pub enum WorkspaceTarget {
   PreviousActiveInMonitor,
   Next,
   Previous,
+  NextEmpty,
   #[allow(dead_code)]
   Direction(Direction),
 }

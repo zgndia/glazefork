@@ -478,19 +478,30 @@ impl WmState {
         )
       }
       WorkspaceTarget::Next => {
-        let workspaces = &config.value.workspaces;
-        let origin_name = origin_workspace.config().name.clone();
-        let origin_index = workspaces
+        let mut names: Vec<String> = config
+          .value
+          .workspaces
           .iter()
-          .position(|workspace| workspace.name == origin_name)
+          .map(|workspace| workspace.name.clone())
+          .collect();
+        let mut dynamic: Vec<String> = self
+          .sorted_workspaces(config)
+          .into_iter()
+          .map(|ws| ws.config().name)
+          .filter(|name| config.workspace_config_index(name).is_none())
+          .collect();
+        names.append(&mut dynamic);
+
+        let origin_name = origin_workspace.config().name.clone();
+        let origin_index = names
+          .iter()
+          .position(|name| name == &origin_name)
           .context("Failed to get index of given workspace.")?;
 
-        let next_workspace_config = workspaces
+        let next_workspace_name = names
           .get(origin_index + 1)
-          .or_else(|| workspaces.first());
-
-        let next_workspace_name =
-          next_workspace_config.map(|config| config.name.clone());
+          .or_else(|| names.first())
+          .cloned();
 
         let next_workspace = next_workspace_name
           .as_ref()
@@ -499,25 +510,68 @@ impl WmState {
         (next_workspace_name, next_workspace)
       }
       WorkspaceTarget::Previous => {
-        let workspaces = &config.value.workspaces;
-        let origin_name = origin_workspace.config().name.clone();
-        let origin_index = workspaces
+        let mut names: Vec<String> = config
+          .value
+          .workspaces
           .iter()
-          .position(|workspace| workspace.name == origin_name)
+          .map(|workspace| workspace.name.clone())
+          .collect();
+        let mut dynamic: Vec<String> = self
+          .sorted_workspaces(config)
+          .into_iter()
+          .map(|ws| ws.config().name)
+          .filter(|name| config.workspace_config_index(name).is_none())
+          .collect();
+        names.append(&mut dynamic);
+
+        let origin_name = origin_workspace.config().name.clone();
+        let origin_index = names
+          .iter()
+          .position(|name| name == &origin_name)
           .context("Failed to get index of given workspace.")?;
 
-        let previous_workspace_config = workspaces.get(
-          origin_index.checked_sub(1).unwrap_or(workspaces.len() - 1),
-        );
-
-        let previous_workspace_name =
-          previous_workspace_config.map(|config| config.name.clone());
+        let previous_workspace_name = names
+          .get(origin_index.checked_sub(1).unwrap_or(names.len() - 1))
+          .cloned();
 
         let previous_workspace = previous_workspace_name
           .as_ref()
           .and_then(|name| self.workspace_by_name(name));
 
         (previous_workspace_name, previous_workspace)
+      }
+      WorkspaceTarget::NextEmpty => {
+        if !origin_workspace.has_children() {
+          (None, None)
+        } else {
+          let active_workspaces = self.sorted_workspaces(config);
+          let origin_monitor_id =
+            origin_workspace.monitor().map(|monitor| monitor.id());
+
+          let empty_on_same_monitor =
+            active_workspaces.iter().find(|ws| {
+              !ws.has_children()
+                && ws.monitor().map(|m| m.id()) == origin_monitor_id
+            });
+
+          if let Some(ws) = empty_on_same_monitor {
+            (Some(ws.config().name), Some(ws.clone()))
+          } else if let Some(inactive) =
+            config.next_inactive_workspace_config(&active_workspaces)
+          {
+            (Some(inactive.name.clone()), None)
+          } else if let Some(ws) =
+            active_workspaces.iter().find(|ws| !ws.has_children())
+          {
+            (Some(ws.config().name), Some(ws.clone()))
+          } else if config.value.general.dynamic_workspaces {
+            let name =
+              config.next_dynamic_workspace_name(&active_workspaces);
+            (Some(name), None)
+          } else {
+            (None, None)
+          }
+        }
       }
 
       WorkspaceTarget::Direction(direction) => {
@@ -568,6 +622,11 @@ impl WmState {
   /// state. This is to prevent events (e.g. workspace activation events)
   /// from being emitted via IPC server before the initial state is
   /// prepared.
+  #[cfg(test)]
+  pub fn mark_initialized_for_test(&mut self) {
+    self.has_initialized = true;
+  }
+
   pub fn emit_event(&self, event: WmEvent) {
     if self.has_initialized
       && (!self.is_paused || matches!(event, WmEvent::PauseChanged { .. }))

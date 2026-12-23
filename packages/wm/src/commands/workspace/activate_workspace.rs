@@ -88,28 +88,47 @@ fn workspace_config(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<WorkspaceConfig> {
+  let active_workspaces = state.workspaces();
   let found_config = match workspace_name {
-    Some(workspace_name) => config
-      .inactive_workspace_configs(&state.workspaces())
-      .into_iter()
-      .find(|config| config.name == workspace_name)
-      .with_context(|| {
-        format!(
+    Some(workspace_name) => {
+      if let Some(cfg) = config
+        .inactive_workspace_configs(&active_workspaces)
+        .into_iter()
+        .find(|config| config.name == workspace_name)
+      {
+        Ok(cfg.clone())
+      } else if config.value.general.dynamic_workspaces
+        && !active_workspaces
+          .iter()
+          .any(|ws| ws.config().name == workspace_name)
+      {
+        Ok(config.dynamic_workspace_config(workspace_name))
+      } else {
+        Err(anyhow::anyhow!(
           "Workspace with name '{workspace_name}' doesn't exist or is already active."
-        )
-      }),
+        ))
+      }
+    }
     None => target_monitor
       .and_then(|target_monitor| {
         config.workspace_config_for_monitor(
           &target_monitor,
-          &state.workspaces(),
+          &active_workspaces,
         )
       })
       .or_else(|| {
-        config.next_inactive_workspace_config(&state.workspaces())
+        config.next_inactive_workspace_config(&active_workspaces)
+      })
+      .cloned()
+      .or_else(|| {
+        config.value.general.dynamic_workspaces.then(|| {
+          let name =
+            config.next_dynamic_workspace_name(&active_workspaces);
+          config.dynamic_workspace_config(&name)
+        })
       })
       .context("No workspace config available to activate workspace."),
   };
 
-  found_config.cloned()
+  found_config
 }

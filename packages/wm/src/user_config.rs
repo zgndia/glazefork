@@ -47,6 +47,18 @@ pub struct UserConfig {
 }
 
 impl UserConfig {
+  /// Creates a `UserConfig` from a parsed config in tests.
+  #[cfg(test)]
+  pub fn from_parsed_for_test(value: ParsedConfig) -> Self {
+    let window_rules_by_event = Self::window_rules_by_event(&value);
+    Self {
+      path: PathBuf::from("test-config.yaml"),
+      value,
+      value_str: String::new(),
+      window_rules_by_event,
+    }
+  }
+
   /// Creates an instance of `UserConfig`. Reads and validates the user
   /// config from the given path.
   ///
@@ -403,8 +415,46 @@ impl UserConfig {
 
   pub fn sort_workspaces(&self, workspaces: &mut [Workspace]) {
     workspaces.sort_by_key(|workspace| {
-      self.workspace_config_index(&workspace.config().name)
+      let name = workspace.config().name;
+      match self.workspace_config_index(&name) {
+        Some(index) => (0u8, index, 0u64, String::new()),
+        None => match name.parse::<u64>() {
+          Ok(num) => (1u8, 0, num, String::new()),
+          Err(_) => (2u8, 0, 0, name),
+        },
+      }
     });
+  }
+
+  /// Synthesizes a non-persistent config for a dynamic workspace.
+  #[must_use]
+  pub fn dynamic_workspace_config(&self, name: &str) -> WorkspaceConfig {
+    let _ = self;
+    WorkspaceConfig {
+      name: name.to_string(),
+      display_name: None,
+      bind_to_monitor: None,
+      keep_alive: false,
+      tiling_layout: None,
+    }
+  }
+
+  /// Returns the lowest unused positive integer name not in configured or
+  /// active workspaces.
+  #[must_use]
+  pub fn next_dynamic_workspace_name(
+    &self,
+    active_workspaces: &[Workspace],
+  ) -> String {
+    (1u64..)
+      .map(|n| n.to_string())
+      .find(|candidate| {
+        !self.value.workspaces.iter().any(|c| c.name == *candidate)
+          && !active_workspaces
+            .iter()
+            .any(|ws| ws.config().name == *candidate)
+      })
+      .expect("unbounded range always yields an unused name")
   }
 
   /// Keybinding configs that should be active for the current binding mode
@@ -464,5 +514,54 @@ mod tests {
   #[test]
   fn sample_config_with_zebar_is_unchanged() {
     assert_eq!(UserConfig::sample_config(true), SAMPLE_CONFIG);
+  }
+
+  #[test]
+  fn dynamic_workspace_names_skip_configured_and_active() {
+    let mut config = UserConfig::from_parsed_for_test(
+      serde_yaml::from_str::<ParsedConfig>(
+        "workspaces:\n  - name: '1'\n  - name: '2'\n",
+      )
+      .unwrap(),
+    );
+    config.value.general.dynamic_workspaces = true;
+
+    assert_eq!(config.next_dynamic_workspace_name(&[]), "3");
+
+    let ws3 = crate::models::Workspace::mock()
+      .name("3".to_string())
+      .call();
+    assert_eq!(config.next_dynamic_workspace_name(&[ws3]), "4");
+  }
+
+  #[test]
+  fn sort_workspaces_orders_configured_then_numeric_dynamic() {
+    let config = UserConfig::from_parsed_for_test(
+      serde_yaml::from_str::<ParsedConfig>(
+        "workspaces:\n  - name: '2'\n  - name: '1'\n",
+      )
+      .unwrap(),
+    );
+    let mut workspaces = vec![
+      crate::models::Workspace::mock()
+        .name("10".to_string())
+        .call(),
+      crate::models::Workspace::mock()
+        .name("1".to_string())
+        .call(),
+      crate::models::Workspace::mock()
+        .name("3".to_string())
+        .call(),
+      crate::models::Workspace::mock()
+        .name("2".to_string())
+        .call(),
+      crate::models::Workspace::mock()
+        .name("scratch".to_string())
+        .call(),
+    ];
+    config.sort_workspaces(&mut workspaces);
+    let names: Vec<_> =
+      workspaces.iter().map(|w| w.config().name).collect();
+    assert_eq!(names, vec!["2", "1", "3", "10", "scratch"]);
   }
 }
