@@ -11,38 +11,26 @@
 
 ---
 
-This fork extends upstream [GlazeWM](https://github.com/glzr-io/glazewm) with a vblank-paced animation driver, native Direct2D + DirectComposition window borders (replacing standalone `tacky-borders`), accordion and dwindle tiling layouts, dynamic and special scratchpad workspaces, flashing-window urgency tracking, move-only grab-and-move, split YAML configs, and Windows stability fixes. It is configured in YAML, driven by keyboard shortcuts or local WebSocket IPC, and built from source with nightly Rust (no prebuilt fork releases are published yet).
+This fork extends upstream [GlazeWM](https://github.com/glzr-io/glazewm) with a vblank-paced animation driver, native Direct2D + DirectComposition window borders, accordion and dwindle tiling layouts, dynamic and special scratchpad workspaces, flashing-window urgency tracking, move-only grab-and-move, split YAML configs, and Windows crash recovery and stability fixes. It is configured in YAML, controlled by keyboard shortcuts or local WebSocket IPC, and built from source with nightly Rust (no prebuilt fork releases are published yet).
 
 ![Tiled browser and two stacked terminals managed by GlazeWM with gaps and a focused window border](resources/assets/screenshot.jpg)
 
 <details>
 <summary><strong>Watch GlazeWM in action</strong></summary>
 
-<br>
-
 ![GlazeWM animated window tiling, dwindle splits, and workspace slide transitions](resources/assets/demo.webp)
 
 </details>
 
-<p align="center">
-  <a href="#changes-from-glzr-ioglazewm">Changes from upstream</a> ·
-  <a href="#features">Features</a> ·
-  <a href="#install">Install</a> ·
-  <a href="#use">Use</a> ·
-  <a href="#platform-support">Platform support</a> ·
-  <a href="#what-to-expect">What to expect</a> ·
-  <a href="#files-and-network">Files and network</a> ·
-  <a href="#faq">FAQ</a> ·
-  <a href="#troubleshooting">Troubleshooting</a>
-</p>
+[Changes from upstream](#changes-from-glzr-ioglazewm) · [Features](#features) · [Install](#install) · [Use](#use) · [Platform support](#platform-support) · [What to expect](#what-to-expect) · [Files and network](#files-and-network) · [Contributing](#contributing)
 
 ## Changes from glzr-io/glazewm
 
-All additions and fixes below live on `main` relative to upstream `glzr-io/glazewm` `main` (`5709ad0a`).
+All additions and fixes below live on `main` relative to upstream `glzr-io/glazewm` `main` ([`5709ad0a`](https://github.com/glzr-io/glazewm/commit/5709ad0a)).
 
-- **Native Direct2D/DirectComposition borders (`borders:`):** renders customizable animated gradient window border overlays directly inside GlazeWM (enabled by default with `ReverseSpiral`, focus `Fade`, `Glow`, `Shadow`, `Auto` corner radius, DPI scaling, and 14 default window exclusions — adapted from MIT-licensed `luke-you/tacky-borders`). Supports both `PascalCase` and `snake_case` YAML values, live-reloads on `wm-reload-config`, tears down cleanly on `wm-exit`, and coordinates with DWM proxy animations via O(1) lookup before falling back to external `tacky-borders`.
+- **Native Direct2D/DirectComposition borders (`borders:`):** renders animated gradient border overlays directly inside GlazeWM (enabled by default with `ReverseSpiral`, focus `Fade`, `Glow`, `Shadow`, `Auto` corner radius, DPI scaling, and 14 default window exclusions — adapted from MIT-licensed [luke-you/tacky-borders](https://github.com/luke-you/tacky-borders)). Accepts `PascalCase` and `snake_case` YAML values, live-reloads on `wm-reload-config`, tears down cleanly on `wm-exit`, and coordinates with DWM proxy animations via O(1) lookup before falling back to external `tacky-borders`.
 - **Opt-in animations & vblank-paced driver:** adds five independently toggled animations under `animations:` (`window_move`, `fullscreen`, `accordion_focus`, `workspace_switch`, and `window_focus`) plus `ease_in_quad`. Driven by a single higher-priority `DwmFlush` thread synchronized to each window's monitor refresh rate (with optional `animations.refresh_rate` capping) and pooled, mapped-and-cloaked DWM thumbnail proxy overlays (`DwmProxyPool`, up to 8 recycled overlays).
-- **Acrylic-aware slides & smart suppression:** keeps GPU-composited proxy overlays for non-Acrylic windows while using direct `SWP_NOSIZE` slides for Acrylic windows (`DWMWA_SYSTEMBACKDROP_TYPE == 3`). Skips workspace slides on `hide_method: 'place_in_corner'`, display settings changes, empty/minimized-only sources, empty/fullscreen targets, and when leaving fullscreen.
+- **Acrylic-aware slides & smart suppression:** keeps GPU-composited proxy overlays for non-Acrylic windows while using direct `SWP_NOSIZE` slides for Acrylic windows (`DWMWA_SYSTEMBACKDROP_TYPE == 3`). Skips workspace slides on `hide_method: 'place_in_corner'`, display settings changes, empty or minimized-only sources, empty or fullscreen targets, and when leaving fullscreen.
 - **Accordion & synchronous dwindle layouts:** adds an AeroSpace-style `accordion` layout with peeking edges controlled by `gaps.accordion_padding` (default `30px`), `workspaces[].tiling_layout`, `set-tiling-layout`, and `toggle-tiling-layout`. Adds `window_behavior.dwindle` to alternate split direction synchronously before inserting each new tiling window (`horizontal` when `width >= height`, `vertical` otherwise), with an initial placement glide animation.
 - **Dynamic & special workspaces:** adds `general.dynamic_workspaces` to create numbered workspaces on demand and prune empty ones, paired with `--next-empty-workspace` on `focus` and `move`. Adds a summonable scratchpad under `special_workspace:` toggled with `focus --special-workspace` and `move --special-workspace`.
 - **Urgency tracking & grab-and-move:** listens for Windows `HSHELL_FLASH` notifications, clears taskbar flashes so auto-hidden taskbars do not stay stuck open, exposes `WindowDto.isUrgent`, emits `window_urgency_changed`, clears urgency across all windows in a workspace when focusing that workspace, and adds `focus --urgent-window` and `set-urgency`. Adds move-only `general.grab_and_move` via a `WH_MOUSE_LL` hook that leaves right-click, middle-click, and scroll events untouched, allows immediate re-grab after release (canceling any active move animation and ordering start/finish events FIFO on the mover thread), skips higher-privilege windows, supports `Escape` cancel, and masks modifier release at key-up so dragging does not open the Start menu or Alt menu bar.
@@ -66,8 +54,6 @@ All additions and fixes below live on `main` relative to upstream `glzr-io/glaze
 <details>
 <summary><b>Inherited features from glzr-io/glazewm</b></summary>
 
-<br>
-
 - Binary-tree tiling, floating, minimized, maximized, and fullscreen window states driven by keyboard shortcuts and binding modes.
 - Multi-monitor workspace management with optional `bind_to_monitor`, `keep_alive`, and `display_name` metadata.
 - Configurable `gaps` (`inner_gap`, `outer_gap`, `single_window_outer_gap`, `scale_with_dpi`).
@@ -80,7 +66,7 @@ All additions and fixes below live on `main` relative to upstream `glzr-io/glaze
 
 ## Install
 
-This fork does not publish prebuilt installers under `zgndia/glazewm` yet. `rust-toolchain.toml` pins the **nightly** Rust toolchain (required for `#![feature(iterator_try_collect)]`).
+This fork does not publish prebuilt installers under `zgndia/glazewm` yet. [`rust-toolchain.toml`](rust-toolchain.toml) pins the **nightly** Rust toolchain (required for `#![feature(iterator_try_collect)]`).
 
 1. Clone the fork and build the three Windows binaries:
 
@@ -107,7 +93,8 @@ This fork does not publish prebuilt installers under `zgndia/glazewm` yet. `rust
    Start-Process -FilePath "<install-dir>\glazewm.exe"
    ```
 
-> Want upstream `glzr-io/glazewm` instead? Prebuilt binaries and package managers (`winget install GlazeWM`, `choco install glazewm`, `scoop bucket add extras && scoop install extras/glazewm`, and [upstream Releases](https://github.com/glzr-io/glazewm/releases)) install **upstream**, not this fork.
+> [!NOTE]
+> Want upstream `glzr-io/glazewm` instead? Prebuilt binaries and package managers (`winget install GlazeWM`, `choco install glazewm`, `scoop bucket add extras; scoop install extras/glazewm`, and [upstream Releases](https://github.com/glzr-io/glazewm/releases)) install **upstream**, not this fork.
 
 ## Use
 
@@ -129,13 +116,12 @@ The cheatsheet below covers the default `sample-config.yaml` bindings and tags f
 
 ![GlazeWM commands and default keybindings cheatsheet](resources/assets/cheatsheet.png)
 
-- Layout defaults added in this fork: `alt+oem_comma` (`Alt + ,`) switches to `accordion` (toggling horizontal/vertical on repeat) and `alt+oem_question` (`Alt + /`) switches back to `tiles`.
-- The cheatsheet shows `Alt + Drag` for `general.grab_and_move`; the code default for `modifier` is `lwin`, so set `modifier: "alt"` if you want `Alt + Drag`.
+- Layout defaults added in this fork: <kbd>Alt</kbd>+<kbd>,</kbd> (`alt+oem_comma`) switches to `accordion` (toggling horizontal/vertical on repeat) and <kbd>Alt</kbd>+<kbd>/</kbd> (`alt+oem_question`) switches back to `tiles`.
+- Pause toggle: <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> (`wm-toggle-pause`) suspends tiling, grab-and-move, and keybindings until pressed again.
+- The cheatsheet labels `general.grab_and_move` as <kbd>Alt</kbd>+Drag; the code default for `modifier` is `lwin`, so set `modifier: "alt"` if you want <kbd>Alt</kbd>+Drag.
 
 <details>
 <summary><b>Fork configuration reference</b></summary>
-
-<br>
 
 Only keys added or changed by this fork are listed below. See [`resources/assets/sample-config.yaml`](resources/assets/sample-config.yaml) for the full default file.
 
@@ -272,8 +258,6 @@ animations:
 <details>
 <summary><b>CLI &amp; IPC additions vs upstream</b></summary>
 
-<br>
-
 Top-level CLI subcommands (`glazewm.exe` or `glazewm-cli.exe`): `start` (`-c`/`--config`, `-v`/`--verbose`, `-q`/`--quiet`), `query` (`q`), `command` (`c`, optional `--id <UUID>`), `sub` (`-e`/`--events`), and `unsub` (`--id`).
 
 | Command / Flag | Behavior |
@@ -296,7 +280,7 @@ Top-level CLI subcommands (`glazewm.exe` or `glazewm-cli.exe`): `start` (`-c`/`-
 ## Platform support
 
 | Capability | Windows 11 | Windows 10 | macOS |
-| --- | :---: | :---: | :---: |
+| :--- | :---: | :---: | :---: |
 | Core tiling, workspaces, IPC, rules | ✓ | ✓ | ~ [^1] |
 | Animations & `DwmFlush` driver | ✓ | ✓ | ✗ |
 | Native Direct2D/DComp borders (`borders:`) | ✓ | ✓ | ✗ |
@@ -331,7 +315,7 @@ Top-level CLI subcommands (`glazewm.exe` or `glazewm-cli.exe`): `start` (`-c`/`-
 | What | Where |
 | --- | --- |
 | User config | `%USERPROFILE%\.glzr\glazewm\config.yaml` (override via `--config` or `GLAZEWM_CONFIG_PATH`) |
-| Error log | `%USERPROFILE%\.glzr\glazewm\errors.log` |
+| Error log | `%USERPROFILE%\.glzr\glazewm\errors.log` (run `glazewm.exe start --verbose` for debug logs) |
 | Cloak crash-recovery journal | `%USERPROFILE%\.glzr\glazewm\cloaked_windows.json` |
 
 GlazeWM connects to:
@@ -340,96 +324,21 @@ GlazeWM connects to:
 
 No outbound internet requests, update checks, or telemetry calls are made by the codebase.
 
-## FAQ
-
-<details>
-<summary><b>How do I run GlazeWM on system startup?</b></summary>
-
-<br>
-
-Right-click the GlazeWM system tray icon and enable **Run on system startup**.
-
-</details>
-
-<details>
-<summary><b>How do I get dwindle tiling or accordion layouts without external scripts?</b></summary>
-
-<br>
-
-Set `window_behavior.dwindle: true` for synchronous aspect-ratio splitting, and set `tiling_layout: "accordion"` on a workspace or bind `set-tiling-layout` / `toggle-tiling-layout` (`alt+oem_comma` and `alt+oem_question` in `sample-config.yaml`). External scripts using `window_layouts:` still work without unknown-key warnings.
-
-</details>
-
-<details>
-<summary><b>What happens to hidden/cloaked windows if GlazeWM crashes?</b></summary>
-
-<br>
-
-If only `glazewm.exe` crashes, `glazewm-watcher.exe` uncloaks managed windows. If both processes are killed together, the next launch reads `%USERPROFILE%\.glzr\glazewm\cloaked_windows.json` and uncloaks any window whose HWND is still alive, matches the recorded PID, and is still cloaked.
-
-</details>
-
-<details>
-<summary><b>How do I write a window rule for a specific app?</b></summary>
-
-<br>
-
-Inspect `window_process`, `window_class`, or `window_title` (for example with AutoHotkey Window Spy or WinLister) and add an entry under `window_rules:`:
-
-```yaml
-window_rules:
-  - commands: ["set-floating"]
-    match:
-      - window_process: { equals: "Flow.Launcher" }
-        window_title: { equals: "Settings" }
-```
-
-</details>
-
-<details>
-<summary><b>How do I temporarily pause GlazeWM keybindings?</b></summary>
-
-<br>
-
-Press `alt+shift+p` (`wm-toggle-pause` in `sample-config.yaml`) to suspend tiling, grab-and-move, and all other keybindings until pressed again.
-
-</details>
-
-## Troubleshooting
-
-### GlazeWM exits or behaves unexpectedly
-
-- Inspect `%USERPROFILE%\.glzr\glazewm\errors.log` for error-level output.
-- Launch from a terminal with debug logging: `.\glazewm.exe start --verbose`.
-
-### A window disappeared after a crash
-
-- Relaunch `glazewm.exe` so startup recovery reads `%USERPROFILE%\.glzr\glazewm\cloaked_windows.json` and uncloaks matching windows before populating state.
-- Ensure `glazewm-watcher.exe` is stored in the same directory as `glazewm.exe`.
-
-### Port `6123` is already in use (`os error 10048`)
-
-- Exit any existing instance with `glazewm-cli.exe command wm-exit`.
-- When running a second test instance side by side, set `GLAZEWM_IPC_PORT` (for example `setx GLAZEWM_IPC_PORT 6124`) for both the WM and the CLI.
-
-### Admin / higher-privilege windows do not tile or grab-and-move
-
-- Windows UIPI blocks a non-elevated process from moving or hooking higher-privilege windows. `grab_and_move` intentionally caches and skips them. Run with a signed `ui_access` build only if you need to manage those windows.
-
-### macOS refuses to start
-
-- Grant Accessibility permission under **System Settings → Privacy & Security → Accessibility** and relaunch.
-
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the codebase overview, container-tree diagram, and crate layout. Fork changes land directly on `main` (with `upstream` tracking `glzr-io/glazewm`).
 
-- Pre-commit hook: `.githooks/pre-commit` runs `cargo fmt --check` on staged Rust files.
-- CI checks (`.github/workflows/lint-check.yaml`):
+- Pre-commit hook: [`.githooks/pre-commit`](.githooks/pre-commit) runs `cargo fmt --check` on staged Rust files.
+- CI lint checks ([`.github/workflows/lint-check.yaml`](.github/workflows/lint-check.yaml)):
 
   ```powershell
   cargo fmt --check
   cargo clippy --all-targets --all-features -- -D warnings
+  ```
+
+- Workspace tests:
+
+  ```powershell
   cargo test --workspace --lib --bins --tests
   ```
 
