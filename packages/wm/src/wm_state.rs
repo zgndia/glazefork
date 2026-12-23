@@ -138,6 +138,8 @@ impl WmState {
       }
     }
 
+    self.sync_animation_refresh_rate();
+
     // Manage windows in reverse z-order (bottom to top). This helps to
     // preserve the original stacking order.
     for native_window in
@@ -281,6 +283,19 @@ impl WmState {
       .map(|(monitor, _)| monitor);
 
     Ok(closest_monitor)
+  }
+
+  /// Syncs the animation driver's reference refresh rate to the highest
+  /// active monitor refresh rate.
+  pub fn sync_animation_refresh_rate(&self) {
+    if let Some(max_hz) = self
+      .monitors()
+      .into_iter()
+      .filter_map(|monitor| monitor.native_properties().refresh_rate)
+      .reduce(f32::max)
+    {
+      self.animations.set_display_refresh_rate(max_hz);
+    }
   }
 
   /// Determines the preferred hide corner for each monitor. Used for

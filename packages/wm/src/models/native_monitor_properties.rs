@@ -17,6 +17,7 @@ pub struct NativeMonitorProperties {
   pub bounds: Rect,
   pub dpi: u32,
   pub scale_factor: f32,
+  pub refresh_rate: Option<f32>,
 }
 
 impl NativeMonitorProperties {
@@ -37,6 +38,10 @@ impl NativeMonitorProperties {
       bounds: native_display.bounds()?,
       dpi: native_display.dpi()?,
       scale_factor: native_display.scale_factor()?,
+      refresh_rate: display_device
+        .refresh_rate()
+        .ok()
+        .filter(|rate| rate.is_finite() && *rate >= 10.0),
     })
   }
 }

@@ -10,7 +10,7 @@ use std::{
 use std::{
   collections::VecDeque,
   sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::{self, SyncSender},
     Condvar,
   },
@@ -34,9 +34,109 @@ use super::{interpolate_rect, move_animation::set_frame};
 #[cfg(not(target_os = "windows"))]
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 
-/// Fallback sleep if `DwmFlush()` fails on Windows.
-#[cfg(target_os = "windows")]
-const DWM_FLUSH_FALLBACK: Duration = Duration::from_millis(4);
+/// Fallback refresh rate when the OS doesn't report a usable value
+/// (e.g. virtual/RDP displays reporting `0` or `1`).
+const DEFAULT_REFRESH_RATE_HZ: f32 = 60.0;
+
+/// Minimum plausible display refresh rate accepted from OS APIs.
+const MIN_VALID_REFRESH_RATE_HZ: f32 = 10.0;
+
+/// Bounds for the fallback sleep if `DwmFlush()` fails on Windows.
+const MIN_FALLBACK_SLEEP: Duration = Duration::from_millis(1);
+const MAX_FALLBACK_SLEEP: Duration = Duration::from_millis(33);
+
+/// Returns the effective target refresh rate in Hz for an animation,
+/// combining the user's optional config override with the window's monitor
+/// refresh rate. Values above the monitor refresh rate clamp to the
+/// monitor rate because animations stay `DwmFlush`-synced.
+#[must_use]
+pub fn effective_refresh_rate(
+  configured_hz: Option<u32>,
+  monitor_hz: Option<f32>,
+) -> Option<f32> {
+  let valid_monitor = monitor_hz
+    .filter(|rate| rate.is_finite() && *rate >= MIN_VALID_REFRESH_RATE_HZ);
+  #[allow(clippy::cast_precision_loss)]
+  let valid_config =
+    configured_hz.filter(|&hz| hz > 0).map(|hz| hz as f32);
+
+  match (valid_config, valid_monitor) {
+    (Some(cfg), Some(mon)) => Some(cfg.min(mon)),
+    (Some(cfg), None) => Some(cfg),
+    (None, Some(mon)) => Some(mon),
+    (None, None) => None,
+  }
+}
+
+fn sanitize_refresh_rate(hz: f32) -> f32 {
+  if hz.is_finite() && hz >= MIN_VALID_REFRESH_RATE_HZ {
+    hz
+  } else {
+    DEFAULT_REFRESH_RATE_HZ
+  }
+}
+
+fn frame_duration_for_hz(hz: f32) -> Duration {
+  Duration::from_secs_f64(1.0 / f64::from(sanitize_refresh_rate(hz)))
+}
+
+fn command_coalesce_window(dwm_hz: f32) -> Duration {
+  frame_duration_for_hz(dwm_hz).mul_f64(0.8)
+}
+
+fn dwm_flush_fallback(dwm_hz: f32) -> Duration {
+  frame_duration_for_hz(dwm_hz)
+    .clamp(MIN_FALLBACK_SLEEP, MAX_FALLBACK_SLEEP)
+}
+
+fn target_frame_interval(target_hz: Option<f32>, dwm_hz: f32) -> Duration {
+  let dwm_hz = sanitize_refresh_rate(dwm_hz);
+  let Some(target) = target_hz else {
+    return Duration::ZERO;
+  };
+  let target = sanitize_refresh_rate(target);
+  if target >= dwm_hz - 0.5 {
+    Duration::ZERO
+  } else {
+    frame_duration_for_hz(target)
+  }
+}
+
+fn should_advance_frame(
+  now: Instant,
+  next_frame_at: &mut Option<Instant>,
+  frame_interval: Duration,
+  vblank_slack: Duration,
+) -> bool {
+  if frame_interval.is_zero() {
+    return true;
+  }
+
+  match *next_frame_at {
+    None => {
+      *next_frame_at = Some(now + frame_interval);
+      true
+    }
+    Some(due) => {
+      if now + vblank_slack < due {
+        return false;
+      }
+
+      let mut next = due + frame_interval;
+      if next <= now {
+        // Recover cleanly after a stall while staying phase-aligned.
+        let behind = now.saturating_duration_since(due);
+        let skips =
+          u32::try_from(behind.as_nanos() / frame_interval.as_nanos())
+            .unwrap_or(u32::MAX);
+        next =
+          due + frame_interval.saturating_mul(skips.saturating_add(1));
+      }
+      *next_frame_at = Some(next);
+      true
+    }
+  }
+}
 
 /// Kind of window animation. A window runs at most one animation of each
 /// kind at a time.
@@ -111,6 +211,7 @@ pub struct ProxyMoveSpec {
   pub focus_on_start: bool,
   pub fade_in: bool,
   pub started_at: Option<Instant>,
+  pub refresh_rate: Option<f32>,
 }
 
 /// Parameters for a GPU-composited DWM thumbnail proxy slide/fade-out
@@ -129,6 +230,7 @@ pub struct ProxyExitSpec {
   pub border_color: Option<Color>,
   pub cloak_on_finish: bool,
   pub hide_taskbar_on_finish: bool,
+  pub refresh_rate: Option<f32>,
 }
 
 /// Steps of an animation, shared between its task/driver and the main
@@ -245,6 +347,8 @@ struct StepsDriverEntry {
   delay: Duration,
   duration: Duration,
   easing: AnimationEasing,
+  target_refresh_rate: Option<f32>,
+  next_frame_at: Option<Instant>,
   began: bool,
   cancelled: Arc<AtomicBool>,
   done: Arc<AtomicBool>,
@@ -263,6 +367,8 @@ struct ProxyDriverEntry {
   move_duration: Duration,
   total_duration: Duration,
   easing: AnimationEasing,
+  target_refresh_rate: Option<f32>,
+  next_frame_at: Option<Instant>,
   top_most: bool,
   uncloak_on_start: bool,
   focus_on_start: bool,
@@ -278,6 +384,8 @@ struct ProxyExitDriverEntry {
   started_at: Instant,
   duration: Duration,
   easing: AnimationEasing,
+  target_refresh_rate: Option<f32>,
+  next_frame_at: Option<Instant>,
   cloak_on_finish: bool,
   hide_taskbar_on_finish: bool,
   appearance: Arc<Mutex<ProxyAppearance>>,
@@ -328,14 +436,16 @@ struct DriverClient {
 
 #[cfg(target_os = "windows")]
 impl DriverClient {
-  fn new() -> Self {
+  fn new(display_refresh_rate_bits: Arc<AtomicU32>) -> Self {
     let shared =
       Arc::new((Mutex::new(DriverState::default()), Condvar::new()));
     let worker_shared = Arc::clone(&shared);
 
     let thread = thread::Builder::new()
       .name("glazewm-anim".to_string())
-      .spawn(move || driver_thread_main(worker_shared))
+      .spawn(move || {
+        driver_thread_main(worker_shared, display_refresh_rate_bits);
+      })
       .ok();
 
     Self { shared, thread }
@@ -475,7 +585,10 @@ fn restore_window_opacity(
 }
 
 #[cfg(target_os = "windows")]
-fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
+fn driver_thread_main(
+  shared: Arc<(Mutex<DriverState>, Condvar)>,
+  display_refresh_rate_bits: Arc<AtomicU32>,
+) {
   set_current_thread_high_priority();
 
   let mut proxy_pool = DwmProxyPool::new();
@@ -489,6 +602,12 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
   let mut last_tick = Instant::now();
 
   loop {
+    let dwm_hz = sanitize_refresh_rate(f32::from_bits(
+      display_refresh_rate_bits.load(Ordering::Relaxed),
+    ));
+    let dwm_interval = frame_duration_for_hz(dwm_hz);
+    let vblank_slack = dwm_interval.mul_f64(0.35);
+
     let had_commands: bool;
     {
       let mut state = lock(mutex);
@@ -582,20 +701,20 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
 
       local_entries.retain(|_, entry| !entry.is_done_or_cancelled());
       if local_entries.is_empty()
-        || last_tick.elapsed() < Duration::from_millis(5)
+        || last_tick.elapsed() < command_coalesce_window(dwm_hz)
       {
         continue;
       }
       // Fall through without waiting for `DwmFlush()` so already-running
-      // sibling animations don't drop a 6ms vblank while a second proxy
-      // is acquired.
+      // sibling animations don't drop a vblank while a second proxy is
+      // acquired.
     }
 
     if !proxy_handles.is_empty() {
       proxy_pool.pump_messages();
     }
     if !had_commands && !dwm_flush() {
-      thread::sleep(DWM_FLUSH_FALLBACK);
+      thread::sleep(dwm_flush_fallback(dwm_hz));
     }
 
     let now = Instant::now();
@@ -617,11 +736,26 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
           if elapsed_since_start < s.delay {
             continue;
           }
+          let frame_interval =
+            target_frame_interval(s.target_refresh_rate, dwm_hz);
           if !s.began {
             s.began = true;
             begin(&s.steps);
+          } else if s.next_frame_at.is_none() && !frame_interval.is_zero()
+          {
+            s.next_frame_at = Some(s.started_at + frame_interval);
           }
           let active_elapsed = elapsed_since_start.saturating_sub(s.delay);
+          if active_elapsed < s.duration
+            && !should_advance_frame(
+              now,
+              &mut s.next_frame_at,
+              frame_interval,
+              vblank_slack,
+            )
+          {
+            continue;
+          }
           let p = progress(active_elapsed, s.duration);
           if !advance(&s.steps, p, s.easing) {
             s.done.store(true, Ordering::Release);
@@ -639,6 +773,8 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
             continue;
           }
 
+          let frame_interval =
+            target_frame_interval(p.target_refresh_rate, dwm_hz);
           if !p.began {
             p.began = true;
             let (thumb_opacity, border_color) = {
@@ -708,10 +844,21 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
               finished_tokens.push(token);
               continue;
             }
+          } else if p.next_frame_at.is_none() && !frame_interval.is_zero()
+          {
+            p.next_frame_at = Some(p.started_at + frame_interval);
           }
 
           let active_elapsed = elapsed_since_start.saturating_sub(p.delay);
           if active_elapsed < p.move_duration {
+            if !should_advance_frame(
+              now,
+              &mut p.next_frame_at,
+              frame_interval,
+              vblank_slack,
+            ) {
+              continue;
+            }
             let prog = progress(active_elapsed, p.move_duration);
             let eased = p.easing.apply(prog);
             let rect =
@@ -802,6 +949,19 @@ fn driver_thread_main(shared: Arc<(Mutex<DriverState>, Condvar)>) {
 
       let elapsed = now.saturating_duration_since(p.started_at);
       if elapsed < p.duration {
+        let frame_interval =
+          target_frame_interval(p.target_refresh_rate, dwm_hz);
+        if p.next_frame_at.is_none() && !frame_interval.is_zero() {
+          p.next_frame_at = Some(p.started_at + frame_interval);
+        }
+        if !should_advance_frame(
+          now,
+          &mut p.next_frame_at,
+          frame_interval,
+          vblank_slack,
+        ) {
+          continue;
+        }
         let prog = progress(elapsed, p.duration);
         let eased = p.easing.apply(prog);
         let rect = interpolate_rect(&p.from_visible, &p.to_visible, eased);
@@ -891,19 +1051,51 @@ impl RunningAnimation {
 }
 
 /// Animations that are currently running on windows.
-#[derive(Default)]
 pub struct WindowAnimations {
   running: HashMap<(WindowId, AnimationKind), RunningAnimation>,
   #[cfg(target_os = "windows")]
   driver: Option<DriverClient>,
   #[cfg(target_os = "windows")]
+  display_refresh_rate_bits: Arc<AtomicU32>,
+  #[cfg(target_os = "windows")]
   next_token: u64,
 }
 
+impl Default for WindowAnimations {
+  fn default() -> Self {
+    Self {
+      running: HashMap::new(),
+      #[cfg(target_os = "windows")]
+      driver: None,
+      #[cfg(target_os = "windows")]
+      display_refresh_rate_bits: Arc::new(AtomicU32::new(
+        DEFAULT_REFRESH_RATE_HZ.to_bits(),
+      )),
+      #[cfg(target_os = "windows")]
+      next_token: 0,
+    }
+  }
+}
+
 impl WindowAnimations {
+  /// Updates the reference display refresh rate used by the animation
+  /// driver for command coalescing, `DwmFlush` fallback sleep, and
+  /// per-window frame pacing.
+  pub fn set_display_refresh_rate(&self, hz: f32) {
+    #[cfg(target_os = "windows")]
+    self
+      .display_refresh_rate_bits
+      .store(sanitize_refresh_rate(hz).to_bits(), Ordering::Relaxed);
+    #[cfg(not(target_os = "windows"))]
+    let _ = hz;
+  }
+
   #[cfg(target_os = "windows")]
   fn ensure_driver(&mut self) -> &DriverClient {
-    self.driver.get_or_insert_with(DriverClient::new)
+    let refresh_rate_bits = Arc::clone(&self.display_refresh_rate_bits);
+    self
+      .driver
+      .get_or_insert_with(|| DriverClient::new(refresh_rate_bits))
   }
 
   #[cfg(target_os = "windows")]
@@ -923,6 +1115,7 @@ impl WindowAnimations {
     kind: AnimationKind,
     duration: Duration,
     easing: AnimationEasing,
+    refresh_rate: Option<f32>,
     steps: AnimationSteps,
   ) {
     self.start_at(
@@ -931,6 +1124,7 @@ impl WindowAnimations {
       Instant::now(),
       duration,
       easing,
+      refresh_rate,
       steps,
     );
   }
@@ -938,6 +1132,7 @@ impl WindowAnimations {
   /// Like [`Self::start`], using `started_at` as the animation's clock
   /// origin so paired animations (e.g. two-phase workspace slides) share
   /// the exact same transition tick.
+  #[allow(clippy::too_many_arguments)]
   pub fn start_at(
     &mut self,
     window_id: WindowId,
@@ -945,6 +1140,7 @@ impl WindowAnimations {
     started_at: Instant,
     duration: Duration,
     easing: AnimationEasing,
+    refresh_rate: Option<f32>,
     steps: AnimationSteps,
   ) {
     self.cancel(window_id, kind);
@@ -985,6 +1181,8 @@ impl WindowAnimations {
         delay,
         duration,
         easing,
+        target_refresh_rate: refresh_rate,
+        next_frame_at: None,
         began: delay.is_zero(),
         cancelled: Arc::clone(&cancelled),
         done: Arc::clone(&done),
@@ -1013,6 +1211,7 @@ impl WindowAnimations {
         delay,
         duration,
         easing,
+        refresh_rate,
       ));
 
       self.running.insert(
@@ -1028,9 +1227,10 @@ impl WindowAnimations {
     }
   }
 
-  /// Starts a 165Hz GPU-composited DWM thumbnail proxy resize/move for
-  /// `window_id`, hiding the real window via `LWA_ALPHA = 0` while the
-  /// overlay glides smoothly from `from_visible` to `to_visible`.
+  /// Starts a vblank-paced (`DwmFlush`) GPU-composited DWM thumbnail proxy
+  /// resize/move for `window_id`, hiding the real window via
+  /// `LWA_ALPHA = 0` while the overlay glides smoothly from `from_visible`
+  /// to `to_visible`.
   ///
   /// When `spec.delay` is non-zero, acquisition and unhiding are deferred
   /// to the driver thread at `t = spec.delay` so outgoing workspace
@@ -1136,6 +1336,8 @@ impl WindowAnimations {
         move_duration: spec.move_duration,
         total_duration,
         easing: spec.easing,
+        target_refresh_rate: spec.refresh_rate,
+        next_frame_at: None,
         top_most: spec.top_most,
         uncloak_on_start: spec.uncloak_on_start,
         focus_on_start: spec.focus_on_start,
@@ -1161,8 +1363,8 @@ impl WindowAnimations {
     true
   }
 
-  /// Starts a 165Hz GPU-composited DWM thumbnail proxy slide-out for an
-  /// outgoing workspace window.
+  /// Starts a vblank-paced (`DwmFlush`) GPU-composited DWM thumbnail proxy
+  /// slide-out for an outgoing workspace window.
   ///
   /// When `spec.cloak_on_finish` is set, the real window stays uncloaked
   /// (keeping OS focus until Phase 2 focuses the incoming workspace) and
@@ -1239,6 +1441,8 @@ impl WindowAnimations {
         started_at: now,
         duration: spec.duration,
         easing: spec.easing,
+        target_refresh_rate: spec.refresh_rate,
+        next_frame_at: None,
         cloak_on_finish: spec.cloak_on_finish,
         hide_taskbar_on_finish: spec.hide_taskbar_on_finish,
         appearance,
@@ -1517,14 +1721,17 @@ async fn run_animation(
   delay: Duration,
   duration: Duration,
   easing: AnimationEasing,
+  refresh_rate: Option<f32>,
 ) {
   if !delay.is_zero() {
     tokio::time::sleep(delay).await;
     begin(&steps);
   }
 
+  let frame_interval =
+    refresh_rate.map_or(FRAME_INTERVAL, frame_duration_for_hz);
   let start = Instant::now();
-  let mut interval = tokio::time::interval(FRAME_INTERVAL);
+  let mut interval = tokio::time::interval(frame_interval);
   interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
   // The first tick completes immediately, and the first frame has already
@@ -1659,6 +1866,7 @@ mod tests {
       AnimationKind::Focus,
       duration,
       AnimationEasing::Linear,
+      None,
       calls.steps(finish_on_cancel),
     );
   }
@@ -1762,6 +1970,7 @@ mod tests {
       AnimationKind::Move,
       Duration::from_secs(10),
       AnimationEasing::Linear,
+      None,
       AnimationSteps {
         frame: Box::new(|_| anyhow::bail!("window destroyed")),
         finish: Box::new(move || {
@@ -1790,6 +1999,7 @@ mod tests {
       AnimationKind::Move,
       Duration::from_secs(10),
       AnimationEasing::Linear,
+      None,
       steps,
     );
     assert!(animations.is_animating_to(
@@ -1826,6 +2036,7 @@ mod tests {
       AnimationKind::Move,
       Duration::from_millis(30),
       AnimationEasing::Linear,
+      None,
       steps,
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1847,6 +2058,7 @@ mod tests {
       AnimationKind::Move,
       Duration::ZERO,
       AnimationEasing::Linear,
+      None,
       steps,
     );
     assert_eq!(calls.frame_count(), 1);
@@ -1874,6 +2086,7 @@ mod tests {
       AnimationKind::Move,
       Duration::from_millis(30),
       AnimationEasing::Linear,
+      None,
       steps,
     );
 
@@ -1945,6 +2158,7 @@ mod tests {
       origin,
       Duration::from_millis(40),
       AnimationEasing::Linear,
+      None,
       steps,
     );
     let animation = animations
@@ -2046,5 +2260,152 @@ mod tests {
         .map(|c| (c.r, c.g, c.b, c.a)),
       Some((0x3a, 0x42, 0x58, 0xff))
     );
+  }
+
+  #[test]
+  fn effective_refresh_rate_respects_config_and_monitor_bounds() {
+    assert_eq!(
+      super::effective_refresh_rate(None, Some(165.0)),
+      Some(165.0)
+    );
+    assert_eq!(
+      super::effective_refresh_rate(Some(60), Some(165.0)),
+      Some(60.0)
+    );
+    assert_eq!(
+      super::effective_refresh_rate(Some(240), Some(165.0)),
+      Some(165.0)
+    );
+    assert_eq!(
+      super::effective_refresh_rate(Some(120), None),
+      Some(120.0)
+    );
+    assert_eq!(
+      super::effective_refresh_rate(Some(120), Some(0.0)),
+      Some(120.0)
+    );
+    assert_eq!(
+      super::effective_refresh_rate(Some(0), Some(144.0)),
+      Some(144.0)
+    );
+    assert_eq!(super::effective_refresh_rate(None, Some(1.0)), None);
+    assert_eq!(super::effective_refresh_rate(None, Some(f32::NAN)), None);
+    assert_eq!(super::effective_refresh_rate(None, None), None);
+  }
+
+  #[test]
+  fn driver_timing_scales_with_refresh_rate() {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+
+    assert!(
+      (ms(super::command_coalesce_window(60.0)) - 13.33).abs() < 0.1
+    );
+    assert!(
+      (ms(super::command_coalesce_window(165.0)) - 4.85).abs() < 0.1
+    );
+    assert!(
+      (ms(super::command_coalesce_window(240.0)) - 3.33).abs() < 0.1
+    );
+
+    assert!((ms(super::dwm_flush_fallback(60.0)) - 16.67).abs() < 0.1);
+    assert!((ms(super::dwm_flush_fallback(165.0)) - 6.06).abs() < 0.1);
+    assert!((ms(super::dwm_flush_fallback(240.0)) - 4.17).abs() < 0.1);
+    assert_eq!(
+      super::dwm_flush_fallback(2000.0),
+      super::MIN_FALLBACK_SLEEP
+    );
+    assert_eq!(super::dwm_flush_fallback(15.0), super::MAX_FALLBACK_SLEEP);
+  }
+
+  #[test]
+  fn target_frame_interval_disables_skipping_at_or_above_dwm_rate() {
+    assert_eq!(super::target_frame_interval(None, 165.0), Duration::ZERO);
+    assert_eq!(
+      super::target_frame_interval(Some(165.0), 165.0),
+      Duration::ZERO
+    );
+    assert_eq!(
+      super::target_frame_interval(Some(164.6), 165.0),
+      Duration::ZERO
+    );
+    assert_eq!(
+      super::target_frame_interval(Some(240.0), 165.0),
+      Duration::ZERO
+    );
+
+    let interval = super::target_frame_interval(Some(60.0), 165.0);
+    assert!((interval.as_secs_f64() * 1000.0 - 16.67).abs() < 0.1);
+  }
+
+  #[test]
+  fn should_advance_frame_paces_and_recovers_from_stalls() {
+    let start = std::time::Instant::now();
+    let mut next = None;
+
+    // Zero interval always advances.
+    assert!(super::should_advance_frame(
+      start,
+      &mut next,
+      Duration::ZERO,
+      Duration::ZERO
+    ));
+    assert_eq!(next, None);
+
+    // 60 Hz target on 120 Hz vblanks draws every 2nd vblank even with
+    // slight early jitter inside the 35% slack window.
+    let target_60 = super::frame_duration_for_hz(60.0);
+    let dwm_120 = super::frame_duration_for_hz(120.0);
+    let slack_120 = dwm_120.mul_f64(0.35);
+
+    next = Some(start + target_60);
+    assert!(!super::should_advance_frame(
+      start + dwm_120,
+      &mut next,
+      target_60,
+      slack_120
+    ));
+    assert!(super::should_advance_frame(
+      start
+        + dwm_120
+          .mul_f64(2.0)
+          .saturating_sub(Duration::from_millis(1)),
+      &mut next,
+      target_60,
+      slack_120
+    ));
+
+    // 120 Hz target on 165 Hz vblanks averages ~120 fps over 1 second.
+    let target_120 = super::frame_duration_for_hz(120.0);
+    let dwm_165 = super::frame_duration_for_hz(165.0);
+    let slack_165 = dwm_165.mul_f64(0.35);
+    let mut next_120 = None;
+    let mut drawn = 0u32;
+    for tick in 0..165u32 {
+      if super::should_advance_frame(
+        start + dwm_165.mul_f64(f64::from(tick)),
+        &mut next_120,
+        target_120,
+        slack_165,
+      ) {
+        drawn += 1;
+      }
+    }
+    assert!(
+      (115..=125).contains(&drawn),
+      "expected ~120 frames/s on 165 Hz vblanks, got {drawn}"
+    );
+
+    // Large stall recovers phase cleanly without burst catch-up.
+    let mut stall_next = Some(start + target_60);
+    let after_stall = start + target_60.mul_f64(5.4);
+    assert!(super::should_advance_frame(
+      after_stall,
+      &mut stall_next,
+      target_60,
+      slack_120
+    ));
+    let scheduled = stall_next.expect("rescheduled");
+    assert!(scheduled > after_stall);
+    assert!(scheduled <= after_stall + target_60);
   }
 }

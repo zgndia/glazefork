@@ -163,6 +163,10 @@ fn merge(
     );
   }
 
+  if value.animations.refresh_rate == Some(0) {
+    bail!("`animations.refresh_rate` must be greater than 0.");
+  }
+
   Ok(LoadedConfig {
     value,
     value_str,
@@ -442,5 +446,14 @@ window_layouts:
       loaded.unknown_keys,
       vec!["general.bogus_option".to_string()]
     );
+  }
+
+  #[test]
+  fn rejects_zero_animation_refresh_rate() {
+    let err =
+      combine(&[file("config.yaml", "animations:\n  refresh_rate: 0\n")])
+        .expect_err("zero refresh_rate should fail");
+
+    assert!(err.to_string().contains("animations.refresh_rate"));
   }
 }

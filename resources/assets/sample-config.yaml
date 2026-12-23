@@ -63,6 +63,12 @@ gaps:
 # off on its own; enable the ones you like.
 # ** Exclusive to Windows.
 animations:
+  # Optional target refresh rate in Hz (e.g. 60 or 120). When omitted or
+  # null, each animation automatically matches its window's monitor
+  # refresh rate. Always stays DwmFlush-synced (clamped to the monitor's
+  # refresh rate).
+  # refresh_rate: null
+
   # Slide windows to their new position (e.g. when moving a window).
   window_move:
     enabled: false

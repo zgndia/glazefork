@@ -34,7 +34,7 @@ Everything below summarizes the 47 commits on `custom/animated` relative to upst
 ### Animations & Visual Transitions
 
 - **Opt-in window animations (`animations:`):** five independently toggled animations — `window_move`, `fullscreen`, `accordion_focus` (`fade` or `slide`), `workspace_switch` (two-phase opaque slide transition), and `window_focus` (`fade`, `glow`, or both). All default to `enabled: false`.
-- **Vblank-paced animation driver:** driven by a single elevated-priority (`THREAD_PRIORITY_ABOVE_NORMAL`) `DwmFlush` thread synchronized to the display refresh rate (e.g., 165 Hz), with a `4 ms` sleep fallback if `DwmFlush()` fails.
+- **Vblank-paced animation driver:** driven by a single elevated-priority (`THREAD_PRIORITY_ABOVE_NORMAL`) `DwmFlush` thread synchronized to the display refresh rate, with dynamic per-window monitor refresh-rate pacing, dynamic command coalescing and fallback sleep scaling, and optional `animations.refresh_rate` capping.
 - **Pooled DWM thumbnail proxy overlays:** GPU-composited resize and workspace slide overlays (`DwmProxyPool`, up to 8 recycled overlays) with rounded borders (`DWMWA_BORDER_COLOR`), mirrored dark-mode shadows (`DWMWA_USE_IMMERSIVE_DARK_MODE`), and `tacky-borders` hide/restore coordination.
 - **Extra easing curve:** adds `ease_in_quad` alongside `linear`, `ease_out_quad`, `ease_out_cubic`, `ease_in_out_cubic`, and `ease_out_back`.
 - **Smart suppression guards:** workspace slides are skipped with `hide_method: 'place_in_corner'`, on display settings changes, when leaving empty or minimized-only workspaces, when entering empty or fullscreen workspaces, and when leaving explicit or borderless fullscreen.
@@ -332,6 +332,12 @@ Supported easing curves (`AnimationEasing`):
 
 ```yaml
 animations:
+  # Optional target refresh rate in Hz (e.g. 60 or 120).
+  # Code default: null (automatically matches each window's monitor refresh rate).
+  # Values <= 0 are rejected during config load. Always stays DwmFlush-synced
+  # (values above the monitor/DWM refresh rate clamp to the native vblank rate).
+  refresh_rate: null
+
   # Slide windows to their new position (e.g., when moving or re-tiling).
   window_move:
     enabled: false

@@ -28,7 +28,7 @@ use wm_platform::{Rect, WindowId, WindowZOrder};
 
 #[cfg(target_os = "windows")]
 use crate::animations::{
-  focus_animation, has_transparency_focus_delta,
+  effective_refresh_rate, focus_animation, has_transparency_focus_delta,
   initial_placement_animation_steps, move_animation_steps,
   settle_placement_steps, slide_start_frame,
   transparency_transition_animation, AnimationKind, FocusAnimation,
@@ -406,6 +406,19 @@ fn fading_accordion_id(
   None
 }
 
+/// Returns the effective target refresh rate for animations on
+/// `container`.
+#[cfg(target_os = "windows")]
+fn window_animation_refresh_rate(
+  container: &impl CommonGetters,
+  config: &UserConfig,
+) -> Option<f32> {
+  let monitor_hz = container
+    .monitor()
+    .and_then(|monitor| monitor.native_properties().refresh_rate);
+  effective_refresh_rate(config.value.animations.refresh_rate, monitor_hz)
+}
+
 /// Slides a window that gained focus within an accordion into place from
 /// the side that it was peeking out on (`style: slide`).
 ///
@@ -467,6 +480,7 @@ fn animate_accordion_focus(
     AnimationKind::Move,
     Duration::from_millis(u64::from(move_config.duration_ms)),
     move_config.easing,
+    window_animation_refresh_rate(window, config),
     move_animation_steps(
       window.native().clone(),
       from,
@@ -942,6 +956,7 @@ fn reposition_window(
               border_color,
               cloak_on_finish,
               hide_taskbar_on_finish,
+              refresh_rate: window_animation_refresh_rate(window, config),
             },
           );
           deferred_cloak = started_exit && cloak_on_finish;
@@ -1148,13 +1163,13 @@ fn reposition_window(
               config,
             );
 
-            // For visible animations, use a 165Hz GPU-composited DWM
-            // thumbnail proxy so Electron/Chromium UI-thread stalls can't
-            // hitch frame pacing. Delayed incoming workspace slides defer
-            // proxy acquisition to the driver thread at `t = delay`.
-            // Position-only slides of Acrylic windows keep direct
-            // `SWP_NOSIZE` moves because `DwmRegisterThumbnail` bypasses
-            // Acrylic blur.
+            // For visible animations, use a vblank-paced (`DwmFlush`)
+            // GPU-composited DWM thumbnail proxy so Electron/Chromium
+            // UI-thread stalls can't hitch frame pacing. Delayed incoming
+            // workspace slides defer proxy acquisition to the driver
+            // thread at `t = delay`. Position-only slides of Acrylic
+            // windows keep direct `SWP_NOSIZE` moves because
+            // `DwmRegisterThumbnail` bypasses Acrylic blur.
             let mut started_proxy = false;
             if let Some(ref start) = move_start {
               let has_acrylic_backdrop =
@@ -1221,6 +1236,9 @@ fn reposition_window(
                       )
                       .then_some(slide_started_at)
                       .flatten(),
+                      refresh_rate: window_animation_refresh_rate(
+                        window, config,
+                      ),
                     },
                   );
                   if started_proxy {
@@ -1298,6 +1316,7 @@ fn reposition_window(
                     AnimationKind::Move,
                     total_duration,
                     AnimationEasing::Linear,
+                    window_animation_refresh_rate(window, config),
                     initial_placement_animation_steps(
                       window.native().clone(),
                       move_start.from,
@@ -1322,6 +1341,7 @@ fn reposition_window(
                       move_config.duration_ms,
                     )),
                     move_config.easing,
+                    window_animation_refresh_rate(window, config),
                     move_animation_steps(
                       window.native().clone(),
                       move_start.from,
@@ -1361,6 +1381,7 @@ fn reposition_window(
                   AnimationKind::Move,
                   INITIAL_PLACEMENT_SETTLE_DURATION,
                   AnimationEasing::Linear,
+                  window_animation_refresh_rate(window, config),
                   settle_placement_steps(
                     window.native().clone(),
                     rect.clone(),
@@ -2065,6 +2086,7 @@ fn apply_unfocused_window_effects(
         AnimationKind::Focus,
         Duration::from_millis(u64::from(window_focus.duration_ms)),
         window_focus.easing,
+        window_animation_refresh_rate(window, config),
         animation.steps,
       );
 
@@ -2159,6 +2181,7 @@ fn apply_focused_window_effects(
           AnimationKind::Focus,
           Duration::from_millis(u64::from(window_focus.duration_ms)),
           window_focus.easing,
+          window_animation_refresh_rate(window, config),
           animation.steps,
         );
 
@@ -2202,6 +2225,7 @@ fn apply_focused_window_effects(
         AnimationKind::Focus,
         Duration::from_millis(u64::from(animation_config.duration_ms)),
         animation_config.easing,
+        window_animation_refresh_rate(window, config),
         animation.steps,
       );
 

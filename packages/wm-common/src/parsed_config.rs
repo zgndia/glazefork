@@ -48,6 +48,14 @@ impl Default for SpecialWorkspaceConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct AnimationsConfig {
+  /// Optional target refresh rate in Hz for window animations.
+  ///
+  /// When `None` (default), each animation automatically paces to the
+  /// refresh rate of its window's monitor. Values higher than the
+  /// monitor's or DWM compositor's refresh rate remain `DwmFlush`-synced
+  /// and clamp to the native vblank rate.
+  pub refresh_rate: Option<u32>,
+
   /// Animation of windows sliding to a new position (e.g. when a window
   /// is moved or the tiling layout changes).
   pub window_move: MoveAnimationConfig,
@@ -791,5 +799,26 @@ mod tests {
 
     let alt = parse("general:\n  grab_and_move:\n    modifier: 'alt'\n");
     assert_eq!(alt.general.grab_and_move.modifier, GrabModifier::Alt);
+  }
+
+  #[test]
+  fn parses_animation_refresh_rate() {
+    let sample =
+      parse(include_str!("../../../resources/assets/sample-config.yaml"));
+    assert_eq!(sample.animations.refresh_rate, None);
+
+    assert_eq!(parse("animations: {}").animations.refresh_rate, None);
+    assert_eq!(
+      parse("animations:\n  refresh_rate: 60\n")
+        .animations
+        .refresh_rate,
+      Some(60)
+    );
+    assert_eq!(
+      parse("animations:\n  refresh_rate: null\n")
+        .animations
+        .refresh_rate,
+      None
+    );
   }
 }
