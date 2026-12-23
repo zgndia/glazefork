@@ -1,5 +1,7 @@
 use anyhow::Context;
 use wm_common::{WindowState, WmEvent};
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 
 use crate::{
   animations::AnimationKind,
@@ -83,6 +85,22 @@ pub fn unmanage_window(
   }
 
   Ok(())
+}
+
+/// Unmanages `window` if another app has embedded it into one of its own
+/// windows. Returns whether it did.
+#[cfg(target_os = "windows")]
+pub fn unmanage_if_embedded(
+  window: WindowContainer,
+  state: &mut WmState,
+) -> anyhow::Result<bool> {
+  if window.native().is_top_level() {
+    return Ok(false);
+  }
+
+  tracing::info!("Window embedded into another window: {window}");
+  unmanage_window(window, state)?;
+  Ok(true)
 }
 
 #[cfg(test)]

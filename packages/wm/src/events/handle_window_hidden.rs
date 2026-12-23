@@ -4,6 +4,8 @@ use wm_platform::NativeWindow;
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 
+#[cfg(target_os = "windows")]
+use crate::commands::window::unmanage_if_embedded;
 use crate::{
   commands::window::unmanage_window,
   traits::{CommonGetters, WindowGetters},
@@ -65,6 +67,20 @@ pub fn handle_window_hidden(
 
   if let Some(window) = found_window {
     info!("Window hidden: {window}");
+
+    #[cfg(target_os = "windows")]
+    if unmanage_if_embedded(window.clone(), state)? {
+      return Ok(());
+    }
+
+    // DWM cloaks owned windows along with their owner (e.g. during owner
+    // animations). Do not re-uncloak or unmanage them while shown with a
+    // cloaked owner.
+    #[cfg(target_os = "windows")]
+    if window.native().is_valid() && window.native().is_cloaked_by_owner()
+    {
+      return Ok(());
+    }
 
     let is_workspace_displayed =
       window.workspace().is_some_and(|ws| ws.is_displayed());

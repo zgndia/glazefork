@@ -33,16 +33,17 @@ use windows::{
         GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
         IsZoomed, SendNotifyMessageW, SetForegroundWindow,
         SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
-        SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_ROOT,
-        GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
-        HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-        LWA_COLORKEY, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOWNA, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
-        WS_THICKFRAME,
+        SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_PARENT,
+        GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER,
+        HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
+        SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
+        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+        WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
+        WS_EX_TOPMOST, WS_THICKFRAME,
       },
     },
   },
@@ -378,6 +379,30 @@ impl NativeWindow {
     unsafe { GetWindow(self.hwnd(), GW_OWNER) }.0 != 0
   }
 
+  /// Implements [`NativeWindowWindowsExt::owner_window_id`].
+  pub(crate) fn owner_window_id(&self) -> Option<WindowId> {
+    let owner = unsafe { GetWindow(self.hwnd(), GW_OWNER) };
+    (owner.0 != 0).then_some(WindowId(owner.0))
+  }
+
+  /// Implements [`NativeWindowWindowsExt::is_top_level`].
+  pub(crate) fn is_top_level(&self) -> bool {
+    // `GA_PARENT`, unlike `GetParent`, never returns the owner window.
+    unsafe { GetAncestor(self.hwnd(), GA_PARENT) == GetDesktopWindow() }
+  }
+
+  /// Implements [`NativeWindowWindowsExt::is_cloaked_by_owner`].
+  pub(crate) fn is_cloaked_by_owner(&self) -> bool {
+    let Some(owner) = self.owner_window_id() else {
+      return false;
+    };
+
+    let is_shown = unsafe { IsWindowVisible(self.hwnd()) }.as_bool();
+    is_shown
+      && self.is_cloaked().unwrap_or(false)
+      && Self::new(owner.0).is_cloaked().unwrap_or(false)
+  }
+
   /// Implements [`NativeWindowWindowsExt::has_window_style`].
   pub(crate) fn has_window_style(&self, style: WINDOW_STYLE) -> bool {
     let current_style =
@@ -401,6 +426,30 @@ impl NativeWindow {
     (current_style & style) != 0
   }
 
+  /// Returns the `SetWindowPos` insert-after handle for `z_order`, or
+  /// `None` when ordering a window against its owner or a window it owns.
+  fn insert_after(&self, z_order: &WindowZOrder) -> Option<HWND> {
+    match z_order {
+      WindowZOrder::TopMost => Some(HWND_TOPMOST),
+      WindowZOrder::Top => Some(HWND_TOP),
+      WindowZOrder::Normal => Some(HWND_NOTOPMOST),
+      WindowZOrder::AfterWindow(window_id) => {
+        let target = HWND(window_id.0);
+        if is_owned_by(self.hwnd(), target)
+          || is_owned_by(target, self.hwnd())
+        {
+          tracing::debug!(
+            "Z-order of {:#x} left as Windows keeps it with {:#x}.",
+            self.handle,
+            target.0
+          );
+          return None;
+        }
+        Some(target)
+      }
+    }
+  }
+
   /// Implements [`NativeWindowWindowsExt::set_window_pos`].
   pub(crate) fn set_window_pos(
     &self,
@@ -408,11 +457,9 @@ impl NativeWindow {
     rect: &Rect,
     flags: SET_WINDOW_POS_FLAGS,
   ) -> crate::Result<()> {
-    let z_order_hwnd = match z_order {
-      WindowZOrder::TopMost => HWND_TOPMOST,
-      WindowZOrder::Top => HWND_TOP,
-      WindowZOrder::Normal => HWND_NOTOPMOST,
-      WindowZOrder::AfterWindow(window_id) => HWND(window_id.0),
+    let (z_order_hwnd, flags) = match self.insert_after(z_order) {
+      Some(z_order_hwnd) => (z_order_hwnd, flags),
+      None => (HWND(0), flags | SWP_NOZORDER),
     };
 
     unsafe {
@@ -491,6 +538,18 @@ impl NativeWindow {
           )
         })?;
 
+        // Uncloaking an owner also uncloaks its owned windows without
+        // updating their own shell view cloak state; clear the view state
+        // first so re-cloaking actually hides them.
+        if cloaked
+          && self.has_owner_window()
+          && self.is_visible().unwrap_or(false)
+        {
+          unsafe { view.set_cloak(1, 0) }.ok().map_err(|_| {
+            crate::Error::Platform("Failed to uncloak window.".to_string())
+          })?;
+        }
+
         // Ref: https://github.com/Ciantic/AltTabAccessor/issues/1#issuecomment-1426877843
         unsafe { view.set_cloak(1, if cloaked { 2 } else { 0 }) }
           .ok()
@@ -552,17 +611,31 @@ impl NativeWindow {
     }
   }
 
+  /// Whether `handle` is already positioned according to `z_order_hwnd`.
+  fn is_z_order_correct(handle: isize, z_order_hwnd: HWND) -> bool {
+    if z_order_hwnd == HWND_TOPMOST {
+      is_on_top(HWND(handle))
+    } else if z_order_hwnd == HWND_NOTOPMOST {
+      !is_topmost(HWND(handle))
+    } else if z_order_hwnd.0 > 0 {
+      is_directly_behind(HWND(handle), z_order_hwnd)
+    } else {
+      false
+    }
+  }
+
   /// Implements [`NativeWindowWindowsExt::set_z_order`].
   pub(crate) fn set_z_order(
     &self,
     z_order: &WindowZOrder,
   ) -> crate::Result<()> {
-    let z_order_hwnd = match z_order {
-      WindowZOrder::TopMost => HWND_TOPMOST,
-      WindowZOrder::Top => HWND_TOP,
-      WindowZOrder::Normal => HWND_NOTOPMOST,
-      WindowZOrder::AfterWindow(window_id) => HWND(window_id.0),
+    let Some(z_order_hwnd) = self.insert_after(z_order) else {
+      return Ok(());
     };
+
+    if Self::is_z_order_correct(self.handle, z_order_hwnd) {
+      return Ok(());
+    }
 
     let flags = SWP_NOACTIVATE
       | SWP_NOCOPYBITS
@@ -577,9 +650,11 @@ impl NativeWindow {
     let handle = self.handle;
     task::spawn(async move {
       tokio::time::sleep(Duration::from_millis(10)).await;
-      let _ = unsafe {
-        SetWindowPos(HWND(handle), z_order_hwnd, 0, 0, 0, 0, flags)
-      };
+      if !Self::is_z_order_correct(handle, z_order_hwnd) {
+        let _ = unsafe {
+          SetWindowPos(HWND(handle), z_order_hwnd, 0, 0, 0, 0, flags)
+        };
+      }
     });
 
     Ok(())
@@ -939,4 +1014,159 @@ fn desktop_window() -> NativeWindow {
   };
 
   NativeWindow::new(handle.0)
+}
+
+const MAX_OWNER_WALK: usize = 32;
+const MAX_Z_ORDER_WALK: usize = 64;
+
+fn is_topmost(window: HWND) -> bool {
+  let ex_style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+  #[allow(clippy::cast_possible_wrap)]
+  let topmost = WS_EX_TOPMOST.0 as isize;
+  (ex_style & topmost) != 0
+}
+
+fn is_owned_by(window: HWND, owner: HWND) -> bool {
+  owner_chain_contains(window.0, owner.0, |hwnd| unsafe {
+    GetWindow(HWND(hwnd), GW_OWNER).0
+  })
+}
+
+fn owner_chain_contains(
+  window: isize,
+  target: isize,
+  owner_of: impl Fn(isize) -> isize,
+) -> bool {
+  if target == 0 {
+    return false;
+  }
+
+  let mut current = window;
+  for _ in 0..MAX_OWNER_WALK {
+    current = owner_of(current);
+    if current == 0 {
+      return false;
+    }
+    if current == target {
+      return true;
+    }
+  }
+
+  false
+}
+
+fn is_directly_behind(window: HWND, insert_after: HWND) -> bool {
+  directly_behind_past_owned(
+    window.0,
+    insert_after.0,
+    |hwnd| unsafe { GetWindow(HWND(hwnd), GW_HWNDPREV).0 },
+    |hwnd| unsafe { GetWindow(HWND(hwnd), GW_OWNER).0 },
+  )
+}
+
+fn directly_behind_past_owned(
+  window: isize,
+  insert_after: isize,
+  prev_of: impl Fn(isize) -> isize,
+  owner_of: impl Fn(isize) -> isize,
+) -> bool {
+  let mut above = window;
+  for _ in 0..MAX_Z_ORDER_WALK {
+    above = prev_of(above);
+    if above == insert_after {
+      return above != 0;
+    }
+    if above == 0 || !owner_chain_contains(above, window, &owner_of) {
+      return false;
+    }
+  }
+
+  false
+}
+
+fn is_on_top(window: HWND) -> bool {
+  is_topmost(window)
+    && on_top_past(
+      window.0,
+      |hwnd| unsafe { GetWindow(HWND(hwnd), GW_HWNDPREV).0 },
+      |above| {
+        let is_visible = unsafe { IsWindowVisible(HWND(above)) }.as_bool();
+        !is_visible
+          || NativeWindow::new(above).is_cloaked().unwrap_or(false)
+          || is_owned_by(HWND(above), window)
+      },
+    )
+}
+
+fn on_top_past(
+  window: isize,
+  prev_of: impl Fn(isize) -> isize,
+  leaves_on_top: impl Fn(isize) -> bool,
+) -> bool {
+  let mut above = window;
+  for _ in 0..MAX_Z_ORDER_WALK {
+    above = prev_of(above);
+    if above == 0 {
+      return true;
+    }
+    if !leaves_on_top(above) {
+      return false;
+    }
+  }
+
+  false
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{
+    directly_behind_past_owned, on_top_past, owner_chain_contains,
+  };
+
+  fn owner_of(hwnd: isize) -> isize {
+    match hwnd {
+      3 => 2,
+      2 => 1,
+      5 => 6,
+      6 => 5,
+      _ => 0,
+    }
+  }
+
+  fn prev_of(hwnd: isize) -> isize {
+    match hwnd {
+      3 => 10,
+      2 => 3,
+      1 => 2,
+      11 => 1,
+      _ => 0,
+    }
+  }
+
+  #[test]
+  fn finds_owners_up_the_chain_and_stops_on_cycles() {
+    assert!(owner_chain_contains(3, 2, owner_of));
+    assert!(owner_chain_contains(3, 1, owner_of));
+    assert!(!owner_chain_contains(1, 3, owner_of));
+    assert!(!owner_chain_contains(3, 4, owner_of));
+    assert!(!owner_chain_contains(3, 3, owner_of));
+    assert!(!owner_chain_contains(3, 0, owner_of));
+    assert!(!owner_chain_contains(5, 7, owner_of));
+  }
+
+  #[test]
+  fn window_counts_as_behind_past_owned_windows() {
+    assert!(directly_behind_past_owned(1, 10, prev_of, owner_of));
+    assert!(directly_behind_past_owned(11, 1, prev_of, owner_of));
+    assert!(!directly_behind_past_owned(11, 10, prev_of, owner_of));
+    assert!(!directly_behind_past_owned(2, 11, prev_of, owner_of));
+    assert!(!directly_behind_past_owned(10, 0, prev_of, owner_of));
+  }
+
+  #[test]
+  fn window_counts_as_on_top_past_windows_leaving_it_there() {
+    assert!(on_top_past(1, prev_of, |above| above != 1));
+    assert!(!on_top_past(11, prev_of, |above| above != 1));
+    assert!(on_top_past(10, prev_of, |_| false));
+  }
 }

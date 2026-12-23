@@ -50,6 +50,11 @@ pub fn platform_sync(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  #[cfg(target_os = "windows")]
+  for window in state.windows_to_redraw() {
+    crate::commands::window::unmanage_if_embedded(window, state)?;
+  }
+
   let focused_container =
     state.focused_container().context("No focused container.")?;
 

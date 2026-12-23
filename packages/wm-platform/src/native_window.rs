@@ -215,6 +215,29 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn has_owner_window(&self) -> bool;
 
+  /// Returns the owner window's [`WindowId`], if this window has one.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn owner_window_id(&self) -> Option<WindowId>;
+
+  /// Whether this window is a top-level window (parented to the desktop,
+  /// not embedded inside another app's window).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_top_level(&self) -> bool;
+
+  /// Whether this shown owned window is currently cloaked along with its
+  /// owner.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_cloaked_by_owner(&self) -> bool;
+
   /// Whether the window has the given window style flag(s) set.
   ///
   /// # Platform-specific
@@ -421,6 +444,18 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn has_owner_window(&self) -> bool {
     self.inner.has_owner_window()
+  }
+
+  fn owner_window_id(&self) -> Option<WindowId> {
+    self.inner.owner_window_id()
+  }
+
+  fn is_top_level(&self) -> bool {
+    self.inner.is_top_level()
+  }
+
+  fn is_cloaked_by_owner(&self) -> bool {
+    self.inner.is_cloaked_by_owner()
   }
 
   fn has_window_style(&self, style: WINDOW_STYLE) -> bool {

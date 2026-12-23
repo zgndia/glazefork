@@ -124,6 +124,13 @@ fn check_is_manageable(
       WS_EX_TOOLWINDOW,
     };
 
+    // Never manage windows embedded into another window (e.g. tabbing
+    // apps).
+    if !native_window.is_top_level() {
+      tracing::debug!("Skipping embedded window: {native_properties:?}");
+      return Ok(None);
+    }
+
     // TODO: Temporary fix for managing Flow Launcher until a force manage
     // command is added.
     let is_flow_launcher = native_properties.process_name
