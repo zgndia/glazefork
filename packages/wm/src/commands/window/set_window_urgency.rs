@@ -133,4 +133,68 @@ mod tests {
     set_window_urgency(&other, false, &mut state).expect("clear again");
     assert!(event_rx.try_recv().is_err());
   }
+
+  #[test]
+  fn focusing_workspace_clears_urgency_on_all_windows() {
+    use crate::{
+      commands::workspace::focus_workspace, models::WorkspaceTarget,
+      user_config::UserConfig,
+    };
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    state.mark_initialized_for_test();
+
+    let win1_a = TilingWindow::mock().call();
+    let ws1 = Workspace::mock()
+      .name("1".to_string())
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![win1_a.clone().into()])
+      .call();
+
+    let win2_last = TilingWindow::mock().call();
+    let win2_other = TilingWindow::mock().call();
+    let ws2 = Workspace::mock()
+      .name("2".to_string())
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![
+        win2_last.clone().into(),
+        win2_other.clone().into(),
+      ])
+      .call();
+    ws2
+      .borrow_child_focus_order_mut()
+      .push_front(win2_last.id());
+
+    let monitor = Monitor::mock()
+      .workspaces(vec![ws1.clone(), ws2.clone()])
+      .call();
+    state
+      .root_container
+      .borrow_children_mut()
+      .push_back(monitor.clone().into());
+    *monitor.borrow_parent_mut() =
+      Some(state.root_container.clone().into());
+    state
+      .root_container
+      .borrow_child_focus_order_mut()
+      .push_back(monitor.id());
+    set_focused_descendant(&win1_a.into(), None);
+
+    let win2_other_c: WindowContainer = win2_other.into();
+    let win2_last_c: WindowContainer = win2_last.into();
+    set_window_urgency(&win2_other_c, true, &mut state).expect("urgent");
+    assert!(win2_other_c.is_urgent());
+
+    let config = UserConfig::from_parsed_for_test(Default::default());
+    focus_workspace(
+      WorkspaceTarget::Name("2".to_string()),
+      &mut state,
+      &config,
+    )
+    .expect("focus ws2");
+    assert!(!win2_other_c.is_urgent());
+    assert!(!win2_last_c.is_urgent());
+  }
 }

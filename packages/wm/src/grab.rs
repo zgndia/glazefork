@@ -170,7 +170,7 @@ pub fn sync_listener(
 }
 
 /// Whether a left-drag with modifier held may grab `window`.
-fn is_grabbable(window: &WindowContainer, state: &WmState) -> bool {
+fn is_grabbable(window: &WindowContainer, _state: &WmState) -> bool {
   matches!(
     window.state(),
     WindowState::Tiling | WindowState::Floating(_)
@@ -178,9 +178,6 @@ fn is_grabbable(window: &WindowContainer, state: &WmState) -> bool {
     && window
       .workspace()
       .is_some_and(|workspace| workspace.is_displayed())
-    && !state
-      .animations
-      .is_animating(window.native().id(), AnimationKind::Move)
 }
 
 fn start(
@@ -203,6 +200,12 @@ fn start(
   let start = window.to_rect()?;
 
   state.animations.cancel(native.id(), AnimationKind::Move);
+
+  if let Ok(frame) = native.frame() {
+    window.update_native_properties(|properties| {
+      properties.frame = frame;
+    });
+  }
 
   set_focused_descendant(&window.as_container(), None);
   state
@@ -369,6 +372,7 @@ mod tests {
     tiling_c.set_display_state(DisplayState::Hidden);
     assert!(!is_grabbable(&tiling_c, &state));
     tiling_c.set_display_state(DisplayState::Shown);
+    assert!(is_grabbable(&tiling_c, &state));
 
     assert!(is_grabbable(&floating.into(), &state));
     assert!(!is_grabbable(&fullscreen.into(), &state));

@@ -69,6 +69,14 @@ pub fn focus_workspace(
     set_focused_descendant(&container_to_focus, None);
     state.pending_sync.queue_focus_change();
 
+    for window in target_workspace
+      .descendants()
+      .filter_map(|container| container.as_window_container().ok())
+      .filter(|window| window.is_urgent())
+    {
+      crate::commands::window::set_window_urgency(&window, false, state)?;
+    }
+
     // Animate the outgoing workspace out first, then slide in the newly
     // displayed workspace from the side of the switch. Skip all slide
     // animations when leaving or entering a workspace with a fullscreen or

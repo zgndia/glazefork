@@ -1,5 +1,6 @@
 use std::{
   cell::{Cell, RefCell},
+  collections::VecDeque,
   sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc, Arc, Condvar, Mutex, OnceLock, PoisonError,
@@ -535,9 +536,7 @@ impl HookState {
       cursor.show(point);
     }
 
-    let _ = self.shared.event_tx.send(GrabEvent::Started {
-      window: platform_impl::NativeWindow::new(window.0).into(),
-    });
+    self.mover.started(window);
 
     // Prevent releasing `lwin` (or `alt`) from opening the Start Menu or
     // menu bar once the mouse press is swallowed.
@@ -623,8 +622,13 @@ struct Mover {
 #[derive(Default)]
 struct MoverState {
   target: Option<(WindowId, Point)>,
-  finish: Option<Finish>,
+  events: VecDeque<MoverEvent>,
   quit: bool,
+}
+
+enum MoverEvent {
+  Started(WindowId),
+  Finish(Finish),
 }
 
 struct Finish {
@@ -643,8 +647,13 @@ impl Mover {
     self.signal.notify_one();
   }
 
+  fn started(&self, window: WindowId) {
+    self.lock().events.push_back(MoverEvent::Started(window));
+    self.signal.notify_one();
+  }
+
   fn finish(&self, finish: Finish) {
-    self.lock().finish = Some(finish);
+    self.lock().events.push_back(MoverEvent::Finish(finish));
     self.signal.notify_one();
   }
 
@@ -655,10 +664,10 @@ impl Mover {
 
   fn run(&self, shared: &GrabShared) {
     loop {
-      let (target, finish) = {
+      let (target, event) = {
         let mut state = self.lock();
         while state.target.is_none()
-          && state.finish.is_none()
+          && state.events.is_empty()
           && !state.quit
         {
           state = self
@@ -671,27 +680,48 @@ impl Mover {
           return;
         }
 
-        let finish = state.finish.take();
-        let target = state
-          .target
-          .take()
-          .filter(|_| finish.as_ref().is_none_or(|f| f.restore.is_none()));
-        (target, finish)
+        let event = state.events.pop_front();
+        let has_restore_queued = matches!(
+          event,
+          Some(MoverEvent::Finish(Finish {
+            restore: Some(_),
+            ..
+          }))
+        ) || state.events.iter().any(|ev| {
+          matches!(
+            ev,
+            MoverEvent::Finish(Finish {
+              restore: Some(_),
+              ..
+            })
+          )
+        });
+        let target = state.target.take().filter(|_| !has_restore_queued);
+        (target, event)
       };
 
       if let Some((window, position)) = target {
         move_window(window, &position);
       }
 
-      if let Some(finish) = finish {
-        if let Some(position) = &finish.restore {
-          move_window(finish.window, position);
+      match event {
+        Some(MoverEvent::Started(window)) => {
+          let _ = shared.event_tx.send(GrabEvent::Started {
+            window: platform_impl::NativeWindow::new(window.0).into(),
+          });
         }
+        Some(MoverEvent::Finish(finish)) => {
+          if let Some(position) = &finish.restore {
+            move_window(finish.window, position);
+          }
 
-        let _ = shared.event_tx.send(GrabEvent::Ended {
-          window: platform_impl::NativeWindow::new(finish.window.0).into(),
-          end: finish.end,
-        });
+          let _ = shared.event_tx.send(GrabEvent::Ended {
+            window: platform_impl::NativeWindow::new(finish.window.0)
+              .into(),
+            end: finish.end,
+          });
+        }
+        None => {}
       }
     }
   }

@@ -2,16 +2,16 @@
   <img src="resources/assets/icon.png" alt="GlazeWM icon" width="96" height="96">
 </p>
 
-<h1 align="center">GlazeWM (zgndia fork)</h1>
+<h1 align="center">GlazeWM (fork)</h1>
 
 <p align="center">
-  <strong>i3-style tiling window manager for Windows with opt-in animations.</strong><br>
-  Windows (primary) · macOS (inherited) · GPL-3.0 · Fork of <a href="https://github.com/glzr-io/glazewm">glzr-io/glazewm</a> (<code>custom/animated</code>)
+  <strong>i3-style tiling window manager for Windows with animations and native borders.</strong><br>
+  Windows (primary) · macOS (inherited) · GPL-3.0 · Fork of <a href="https://github.com/glzr-io/glazewm">glzr-io/glazewm</a>
 </p>
 
 ---
 
-This fork extends upstream [GlazeWM](https://github.com/glzr-io/glazewm) with a vblank-paced animation driver, accordion and dwindle tiling layouts, dynamic and special scratchpad workspaces, flashing-window urgency tracking, move-only grab-and-move, split YAML configs, and Windows stability fixes. It is configured in YAML, driven by keyboard shortcuts or local WebSocket IPC, and built from source with nightly Rust (no prebuilt fork releases are published yet).
+This fork extends upstream [GlazeWM](https://github.com/glzr-io/glazewm) with a vblank-paced animation driver, native Direct2D + DirectComposition window borders (replacing standalone `tacky-borders`), accordion and dwindle tiling layouts, dynamic and special scratchpad workspaces, flashing-window urgency tracking, move-only grab-and-move, split YAML configs, and Windows stability fixes. It is configured in YAML, driven by keyboard shortcuts or local WebSocket IPC, and built from source with nightly Rust (no prebuilt fork releases are published yet).
 
 ![Tiled browser and two stacked terminals managed by GlazeWM with gaps and a focused window border](resources/assets/screenshot.jpg)
 
@@ -38,14 +38,15 @@ This fork extends upstream [GlazeWM](https://github.com/glzr-io/glazewm) with a 
 
 ## Changes from glzr-io/glazewm
 
-All additions and fixes below live on branch `custom/animated` relative to upstream `glzr-io/glazewm` `main` (`5709ad0a`).
+All additions and fixes below live on `main` relative to upstream `glzr-io/glazewm` `main` (`5709ad0a`).
 
+- **Native Direct2D/DirectComposition borders (`borders:`):** renders customizable animated gradient window border overlays directly inside GlazeWM (enabled by default with `ReverseSpiral`, focus `Fade`, `Glow`, `Shadow`, `Auto` corner radius, DPI scaling, and 14 default window exclusions — adapted from MIT-licensed `luke-you/tacky-borders`). Supports both `PascalCase` and `snake_case` YAML values, live-reloads on `wm-reload-config`, tears down cleanly on `wm-exit`, and coordinates with DWM proxy animations via O(1) lookup before falling back to external `tacky-borders`.
 - **Opt-in animations & vblank-paced driver:** adds five independently toggled animations under `animations:` (`window_move`, `fullscreen`, `accordion_focus`, `workspace_switch`, and `window_focus`) plus `ease_in_quad`. Driven by a single higher-priority `DwmFlush` thread synchronized to each window's monitor refresh rate (with optional `animations.refresh_rate` capping) and pooled, mapped-and-cloaked DWM thumbnail proxy overlays (`DwmProxyPool`, up to 8 recycled overlays).
 - **Acrylic-aware slides & smart suppression:** keeps GPU-composited proxy overlays for non-Acrylic windows while using direct `SWP_NOSIZE` slides for Acrylic windows (`DWMWA_SYSTEMBACKDROP_TYPE == 3`). Skips workspace slides on `hide_method: 'place_in_corner'`, display settings changes, empty/minimized-only sources, empty/fullscreen targets, and when leaving fullscreen.
 - **Accordion & synchronous dwindle layouts:** adds an AeroSpace-style `accordion` layout with peeking edges controlled by `gaps.accordion_padding` (default `30px`), `workspaces[].tiling_layout`, `set-tiling-layout`, and `toggle-tiling-layout`. Adds `window_behavior.dwindle` to alternate split direction synchronously before inserting each new tiling window (`horizontal` when `width >= height`, `vertical` otherwise), with an initial placement glide animation.
 - **Dynamic & special workspaces:** adds `general.dynamic_workspaces` to create numbered workspaces on demand and prune empty ones, paired with `--next-empty-workspace` on `focus` and `move`. Adds a summonable scratchpad under `special_workspace:` toggled with `focus --special-workspace` and `move --special-workspace`.
-- **Urgency tracking & grab-and-move:** listens for Windows `HSHELL_FLASH` notifications, clears taskbar flashes so auto-hidden taskbars do not stay stuck open, exposes `WindowDto.isUrgent`, emits `window_urgency_changed`, and adds `focus --urgent-window` and `set-urgency`. Adds move-only `general.grab_and_move` via a `WH_MOUSE_LL` hook that leaves right-click, middle-click, and scroll events untouched, skips higher-privilege windows, supports `Escape` cancel, and masks modifier release at key-up so dragging does not open the Start menu or Alt menu bar.
-- **Split configs, IPC port, log privacy & opt-in Zebar:** adds top-level `include:` YAML merging with duplicate-key errors naming both files, unknown-key warnings via `serde_ignored` (allowing `include`, `window_layouts`, and `window_layouts.*`), `GLAZEWM_IPC_PORT` override for the WM and CLI, title redaction (`"<redacted>"`) in `WindowDto` `Debug` output, and unchecked-by-default Zebar install in `resources/wix/bundle.wxs`.
+- **Urgency tracking & grab-and-move:** listens for Windows `HSHELL_FLASH` notifications, clears taskbar flashes so auto-hidden taskbars do not stay stuck open, exposes `WindowDto.isUrgent`, emits `window_urgency_changed`, clears urgency across all windows in a workspace when focusing that workspace, and adds `focus --urgent-window` and `set-urgency`. Adds move-only `general.grab_and_move` via a `WH_MOUSE_LL` hook that leaves right-click, middle-click, and scroll events untouched, allows immediate re-grab after release (canceling any active move animation and ordering start/finish events FIFO on the mover thread), skips higher-privilege windows, supports `Escape` cancel, and masks modifier release at key-up so dragging does not open the Start menu or Alt menu bar.
+- **Split configs, IPC port, log privacy & paired Zebar fork:** adds top-level `include:` YAML merging with duplicate-key errors naming both files, unknown-key warnings via `serde_ignored` (allowing `include`, `window_layouts`, and `window_layouts.*`), `GLAZEWM_IPC_PORT` override for the WM and CLI, title redaction (`"<redacted>"`) in `WindowDto` `Debug` output, and unchecked-by-default Zebar install pointing at [zgndia/zebar](https://github.com/zgndia/zebar) in `resources/wix/bundle.wxs`, `resources/wix/bundle-theme.wxl`, and `resources/scripts/package.ps1`.
 - **Windows stability & crash recovery:** journals WM-cloaked `{ hwnd, pid }` entries in `cloaked_windows.json` and restores surviving matches on startup before `populate()`; uncloaks cleanly on `wm-exit` and inside `glazewm-watcher` on a short-lived thread to avoid COM exit deadlocks; upgrades `mio` (`1.0.4` → `1.2.3`) so child processes do not inherit the IPC socket (`WSA_FLAG_NO_HANDLE_INHERIT`); calls `DisableProcessWindowsGhosting` at startup; omits `SWP_NOSENDCHANGING` in `DeferWindowPos` to prevent Windows 11 `HDWP` leaks; tracks pending focus requests (`1 s` expiry) to ignore stale OS focus echoes; clears transparency on exit only when GlazeWM applied it; and fixes borderless fullscreen gaps, corner mutations, taskbar confirmation deduplication, DPI flag clearing, accordion restacking flicker, and the `child_focus_order` iterator.
 - **Redraw performance:** indexes focus order once per `redraw_containers` pass, hoists `has_tacky_borders()`, uses stack-formatted UTF-16 matching for `tacky-borders`, batches multi-overlay moves with `BeginDeferWindowPos`, skips redundant `SWP_FRAMECHANGED`/border/corner writes, and short-circuits animated move events before querying DWM frame bounds.
 
@@ -53,6 +54,7 @@ All additions and fixes below live on branch `custom/animated` relative to upstr
 
 | Feature | What you can do |
 | --- | --- |
+| **Native window borders** | Render Direct2D + DirectComposition gradient borders with `ReverseSpiral`, `Fade`, `Glow`, `Shadow`, `Auto` corner radius, and per-window rules (`borders:`). |
 | **Window animations** | Toggle `window_move`, `fullscreen`, `accordion_focus`, `workspace_switch`, and `window_focus` (`fade`, `glow`, or both) independently with vblank pacing and 6 easing curves. |
 | **Accordion & dwindle** | Stack windows in `accordion` mode with peeking siblings, or enable `window_behavior.dwindle` for synchronous aspect-ratio splitting. |
 | **Dynamic & special workspaces** | Create numbered workspaces on demand with `--next-empty-workspace`, and toggle a dedicated scratchpad with `--special-workspace`. |
@@ -71,7 +73,7 @@ All additions and fixes below live on branch `custom/animated` relative to upstr
 - Configurable `gaps` (`inner_gap`, `outer_gap`, `single_window_outer_gap`, `scale_with_dpi`).
 - Window rules matching `window_process`, `window_class`, and `window_title` with `equals`, `includes`, `regex`, `not_equals`, and `not_regex`.
 - Windows 11 colored borders, corner style overrides, title-bar hiding, and window opacity effects.
-- Local WebSocket IPC server with CLI (`query`, `command`, `sub`, `unsub`) and optional [Zebar](https://github.com/glzr-io/zebar) status-bar integration.
+- Local WebSocket IPC server with CLI (`query`, `command`, `sub`, `unsub`) and optional [Zebar](https://github.com/zgndia/zebar) status-bar integration.
 - Focus-follows-cursor, cursor jumping, system tray controls, and pause toggle (`wm-toggle-pause`).
 
 </details>
@@ -85,7 +87,6 @@ This fork does not publish prebuilt installers under `zgndia/glazewm` yet. `rust
    ```powershell
    git clone https://github.com/zgndia/glazewm.git
    Set-Location glazewm
-   git checkout custom/animated
 
    cargo +nightly build --release -p wm -p wm-watcher -p wm-cli --bin glazewm --bin glazewm-watcher --bin glazewm-cli
    ```
@@ -176,6 +177,54 @@ window_behavior:
   # ('horizontal' when width >= height, 'vertical' when height > width).
   dwindle: false
 
+# Native Direct2D + DirectComposition borders (Windows-only, enabled by default).
+# Values accept PascalCase or snake_case (e.g. 'ReverseSpiral' / 'reverse_spiral').
+borders:
+  enabled: true
+  border_width: 2
+  border_offset: -1
+  border_radius: "Auto" # 'Auto', 'Square', 'Round', 'RoundSmall', or px number
+  border_z_order: "AboveWindow" # 'AboveWindow' or 'BelowWindow'
+  follow_native_border: true
+  initialize_delay: 80
+  unminimize_delay: 80
+  active_color:
+    colors: ["#8dbcff", "#6a95e8"]
+    direction: "45deg"
+  inactive_color:
+    colors: ["#3a4258", "#2a3042"]
+    direction:
+      start: [0.0, 1.0]
+      end: [1.0, 0.0]
+  animations:
+    enabled: true
+    fps: 60
+    active:
+      - type: "ReverseSpiral"
+        duration: 4000
+        easing: "Linear"
+      - type: "Fade"
+        duration: 220
+        easing: "EaseInOutQuad"
+    inactive:
+      - type: "Fade"
+        duration: 220
+        easing: "EaseInOutQuad"
+  effects:
+    enabled: true
+    active:
+      - type: "Glow"
+        blur: 4.0
+        spread: 0.0
+        opacity: 0.35
+      - type: "Shadow"
+        blur: 2.0
+        spread: 0.0
+        opacity: 0.2
+        translation: { x: 0, y: 2 }
+    inactive: []
+  window_rules: [] # Defaults exclude shell windows, zebar, glazewm, PowerToys, etc.
+
 # Windows-only; all animations default to enabled: false.
 # Easing values: 'linear', 'ease_in_quad', 'ease_out_quad',
 # 'ease_out_cubic', 'ease_in_out_cubic', 'ease_out_back'.
@@ -250,6 +299,7 @@ Top-level CLI subcommands (`glazewm.exe` or `glazewm-cli.exe`): `start` (`-c`/`-
 | --- | :---: | :---: | :---: |
 | Core tiling, workspaces, IPC, rules | ✓ | ✓ | ~ [^1] |
 | Animations & `DwmFlush` driver | ✓ | ✓ | ✗ |
+| Native Direct2D/DComp borders (`borders:`) | ✓ | ✓ | ✗ |
 | `window_focus` `glow` & `window_effects` `border` / `corner_style` | ✓ | ✗ [^2] | ✗ |
 | `grab_and_move` (`WH_MOUSE_LL`) | ✓ | ✓ | ✗ |
 | `HSHELL_FLASH` urgency tracking | ✓ | ✓ | ✗ |
@@ -372,7 +422,7 @@ Press `alt+shift+p` (`wm-toggle-pause` in `sample-config.yaml`) to suspend tilin
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the codebase overview, container-tree diagram, and crate layout. On this fork, keep `main` tracking upstream `glzr-io/glazewm` and develop custom changes on `custom/animated`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the codebase overview, container-tree diagram, and crate layout. Fork changes land directly on `main` (with `upstream` tracking `glzr-io/glazewm`).
 
 - Pre-commit hook: `.githooks/pre-commit` runs `cargo fmt --check` on staged Rust files.
 - CI checks (`.github/workflows/lint-check.yaml`):
@@ -386,14 +436,15 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the codebase overview, container-tree
 ## Credits & Legal
 
 - Upstream project: [glzr-io/glazewm](https://github.com/glzr-io/glazewm) (core architecture, original `logo.svg`/`icon.png`, and upstream community at [discord.gg/ud6z3qjRvM](https://discord.gg/ud6z3qjRvM)).
-- Optional status bar: [Zebar](https://github.com/glzr-io/zebar).
-- Fork maintained at [zgndia/glazewm](https://github.com/zgndia/glazewm) (`custom/animated`).
+- Optional status bar: [zgndia/zebar](https://github.com/zgndia/zebar) (fork of [glzr-io/zebar](https://github.com/glzr-io/zebar)).
+- Native border renderer adapted from MIT-licensed [luke-you/tacky-borders](https://github.com/luke-you/tacky-borders).
+- Fork maintained at [zgndia/glazewm](https://github.com/zgndia/glazewm).
 
 Licensed under the [GNU GPLv3](LICENSE.md).
 
 <div align="center">
 <br>
 
-**GlazeWM (`zgndia` fork)** · *vblank-paced animations and daily-driver refinements on Windows*
+**GlazeWM (fork)** · *vblank-paced animations, native Direct2D borders, and daily-driver refinements on Windows*
 
 </div>
