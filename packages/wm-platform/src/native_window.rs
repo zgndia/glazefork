@@ -308,6 +308,13 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn mark_fullscreen(&self, fullscreen: bool) -> crate::Result<()>;
 
+  /// Stops the window's taskbar button from flashing, if it is flashing.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn stop_flashing(&self);
+
   /// Adds or removes the window from the native taskbar.
   ///
   /// Cloaked windows are normally always shown in the taskbar, but can be
@@ -493,6 +500,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn mark_fullscreen(&self, fullscreen: bool) -> crate::Result<()> {
     self.inner.mark_fullscreen(fullscreen)
+  }
+
+  fn stop_flashing(&self) {
+    self.inner.stop_flashing();
   }
 
   fn set_taskbar_visibility(&self, visible: bool) -> crate::Result<()> {

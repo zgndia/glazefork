@@ -277,6 +277,7 @@ fn sync_focus(
   // triggered.
   let result = if let Some(window) = native_window {
     tracing::info!("Setting focus to window: {window}");
+    crate::commands::window::set_window_urgency(&window, false, state)?;
     #[cfg(target_os = "windows")]
     if !window.native().is_foreground() {
       state

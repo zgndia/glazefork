@@ -32,6 +32,9 @@ pub struct WindowDto {
   pub class_name: String,
   pub process_name: String,
   pub active_drag: Option<ActiveDrag>,
+  /// Whether the window has requested attention since it was last
+  /// focused.
+  pub is_urgent: bool,
 }
 
 impl fmt::Debug for WindowDto {
@@ -56,6 +59,7 @@ impl fmt::Debug for WindowDto {
     s.field("class_name", &self.class_name);
     s.field("process_name", &self.process_name)
       .field("active_drag", &self.active_drag)
+      .field("is_urgent", &self.is_urgent)
       .finish()
   }
 }
@@ -96,6 +100,7 @@ mod tests {
       class_name: "TestClass".to_string(),
       process_name: "test".to_string(),
       active_drag: None,
+      is_urgent: false,
     };
 
     let debug = format!("{dto:?}");

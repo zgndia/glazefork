@@ -75,6 +75,13 @@ pub enum WindowEvent {
     window_id: WindowId,
     notification: WindowEventNotification,
   },
+
+  /// Window requested attention (e.g. taskbar button flashed via
+  /// `HSHELL_FLASH`).
+  AttentionRequested {
+    window: NativeWindow,
+    notification: WindowEventNotification,
+  },
 }
 
 impl WindowEvent {
@@ -89,7 +96,8 @@ impl WindowEvent {
       | Self::Minimized { window, .. }
       | Self::MinimizeEnded { window, .. }
       | Self::Shown { window, .. }
-      | Self::TitleChanged { window, .. } => Some(window),
+      | Self::TitleChanged { window, .. }
+      | Self::AttentionRequested { window, .. } => Some(window),
       Self::Destroyed { .. } => None,
     }
   }
@@ -105,7 +113,8 @@ impl WindowEvent {
       | Self::MinimizeEnded { notification, .. }
       | Self::Shown { notification, .. }
       | Self::TitleChanged { notification, .. }
-      | Self::Destroyed { notification, .. } => notification,
+      | Self::Destroyed { notification, .. }
+      | Self::AttentionRequested { notification, .. } => notification,
     }
   }
 }

@@ -128,6 +128,7 @@ pub fn handle_window_focused(
     // Native focus has been synced to the WM's focused container.
     if focused_container == window.clone().into() {
       state.is_focus_synced = true;
+      crate::commands::window::set_window_urgency(&window, false, state)?;
       state.pending_sync.queue_workspace_to_reorder(workspace);
       return Ok(());
     }
@@ -149,6 +150,7 @@ pub fn handle_window_focused(
 
     // Update the WM's focus state.
     set_focused_descendant(&window.clone().into(), None);
+    crate::commands::window::set_window_urgency(&window, false, state)?;
 
     // Run window rules for focus events.
     run_window_rules(

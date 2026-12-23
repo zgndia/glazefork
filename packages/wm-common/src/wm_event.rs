@@ -55,6 +55,10 @@ pub enum WmEvent {
     unmanaged_id: Uuid,
     unmanaged_handle: isize,
   },
+  WindowUrgencyChanged {
+    updated_window: ContainerDto,
+    workspace_name: Option<String>,
+  },
   WorkspaceActivated {
     activated_workspace: ContainerDto,
   },

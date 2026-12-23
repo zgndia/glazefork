@@ -26,9 +26,10 @@ use crate::{
     },
     monitor::focus_monitor,
     window::{
-      ignore_window, move_window_in_direction, move_window_to_workspace,
-      resize_window, set_window_position, set_window_size,
-      update_window_state, WindowPositionTarget,
+      focus_urgent_window, ignore_window, move_window_in_direction,
+      move_window_to_workspace, resize_window, set_window_position,
+      set_window_size, set_window_urgency, update_window_state,
+      WindowPositionTarget,
     },
     workspace::{
       focus_workspace, move_workspace_in_direction,
@@ -37,7 +38,8 @@ use crate::{
   },
   events::{
     handle_display_settings_changed, handle_mouse_move,
-    handle_window_destroyed, handle_window_focused, handle_window_hidden,
+    handle_window_attention_requested, handle_window_destroyed,
+    handle_window_focused, handle_window_hidden,
     handle_window_minimize_ended, handle_window_minimized,
     handle_window_moved_or_resized, handle_window_shown,
     handle_window_title_changed,
@@ -139,6 +141,9 @@ impl WindowManager {
         }
         WindowEvent::Destroyed { window_id, .. } => {
           handle_window_destroyed(window_id, state)
+        }
+        WindowEvent::AttentionRequested { window, .. } => {
+          handle_window_attention_requested(&window, state)
         }
       },
     }?;
@@ -330,6 +335,10 @@ impl WindowManager {
 
         if args.next_empty_workspace {
           focus_workspace(WorkspaceTarget::NextEmpty, state, config)?;
+        }
+
+        if args.urgent_window {
+          focus_urgent_window(state, config)?;
         }
 
         Ok(())
@@ -636,6 +645,12 @@ impl WindowManager {
 
             Ok(())
           }
+          _ => Ok(()),
+        }
+      }
+      InvokeCommand::SetUrgency { urgent } => {
+        match subject_container.as_window_container() {
+          Ok(window) => set_window_urgency(&window, *urgent, state),
           _ => Ok(()),
         }
       }

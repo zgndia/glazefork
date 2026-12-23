@@ -200,6 +200,15 @@ pub trait WindowGetters: CommonGetters {
 
   fn set_active_drag(&self, active_drag: Option<ActiveDrag>);
 
+  /// Timestamp of the last attention alert if this window is urgent.
+  fn urgency_alert_at(&self) -> Option<std::time::Instant>;
+
+  fn set_urgency_alert_at(&self, alert_at: Option<std::time::Instant>);
+
+  fn is_urgent(&self) -> bool {
+    self.urgency_alert_at().is_some()
+  }
+
   /// Gets the cached native window properties.
   fn native_properties(&self) -> NativeWindowProperties;
 
@@ -359,6 +368,17 @@ macro_rules! impl_window_getters {
 
       fn set_active_drag(&self, active_drag: Option<ActiveDrag>) {
         self.0.borrow_mut().active_drag = active_drag;
+      }
+
+      fn urgency_alert_at(&self) -> Option<std::time::Instant> {
+        self.0.borrow().urgency_alert_at
+      }
+
+      fn set_urgency_alert_at(
+        &self,
+        alert_at: Option<std::time::Instant>,
+      ) {
+        self.0.borrow_mut().urgency_alert_at = alert_at;
       }
 
       fn native_properties(&self) -> NativeWindowProperties {

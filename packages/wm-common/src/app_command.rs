@@ -148,6 +148,7 @@ pub enum SubscribableEvent {
   UserConfigChanged,
   WindowManaged,
   WindowUnmanaged,
+  WindowUrgencyChanged,
   WorkspaceActivated,
   WorkspaceDeactivated,
   WorkspaceUpdated,
@@ -206,6 +207,10 @@ pub enum InvokeCommand {
     visibility: TitleBarVisibility,
   },
   SetTransparency(SetTransparencyCommand),
+  SetUrgency {
+    #[clap(long, default_value_t = true, action = clap::ArgAction::Set)]
+    urgent: bool,
+  },
   ShellExec {
     #[clap(long, action)]
     hide_window: bool,
@@ -359,6 +364,9 @@ pub struct InvokeFocusCommand {
 
   #[clap(long)]
   pub next_empty_workspace: bool,
+
+  #[clap(long)]
+  pub urgent_window: bool,
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Serialize)]
