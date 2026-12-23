@@ -114,9 +114,11 @@ pub fn handle_display_settings_changed(
     }
   }
 
-  // Redraw full container tree.
+  // Redraw full container tree without animating or cloaking (avoids
+  // kicking exclusive-fullscreen games out on mode switches).
   state
     .pending_sync
+    .queue_suppress_animations()
     .queue_container_to_redraw(state.root_container.clone());
 
   Ok(())

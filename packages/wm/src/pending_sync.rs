@@ -34,6 +34,10 @@ pub struct PendingSync {
   /// Whether this sync transitions away from a fullscreen window (state
   /// change, unmanage, or workspace switch).
   is_leaving_fullscreen: bool,
+
+  /// Whether animations should be suppressed for this sync (e.g. display
+  /// resolution / monitor layout changes).
+  animations_suppressed: bool,
 }
 
 impl PendingSync {
@@ -45,6 +49,7 @@ impl PendingSync {
       || self.needs_all_effects_update
       || self.needs_cursor_jump
       || self.is_leaving_fullscreen
+      || self.animations_suppressed
   }
 
   pub fn clear(&mut self) -> &mut Self {
@@ -55,6 +60,7 @@ impl PendingSync {
     self.needs_all_effects_update = false;
     self.needs_cursor_jump = false;
     self.is_leaving_fullscreen = false;
+    self.animations_suppressed = false;
     self
   }
 
@@ -127,6 +133,11 @@ impl PendingSync {
     self
   }
 
+  pub fn queue_suppress_animations(&mut self) -> &mut Self {
+    self.animations_suppressed = true;
+    self
+  }
+
   pub fn needs_focus_update(&self) -> bool {
     self.needs_focus_update
   }
@@ -145,6 +156,10 @@ impl PendingSync {
 
   pub fn is_leaving_fullscreen(&self) -> bool {
     self.is_leaving_fullscreen
+  }
+
+  pub fn animations_suppressed(&self) -> bool {
+    self.animations_suppressed
   }
 
   pub fn containers_to_redraw(&self) -> &HashMap<Uuid, Container> {

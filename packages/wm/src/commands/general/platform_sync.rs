@@ -94,7 +94,11 @@ pub fn platform_sync(
   #[cfg(not(target_os = "windows"))]
   let is_transitioning_from_fullscreen = false;
 
-  let instant_accordion = (!is_transitioning_from_fullscreen
+  let animations_suppressed = state.pending_sync.animations_suppressed();
+  let suppress_animations =
+    is_transitioning_from_fullscreen || animations_suppressed;
+
+  let instant_accordion = (!suppress_animations
     && state.pending_sync.needs_focus_update())
   .then(|| fading_accordion_id(&focused_container, state, config))
   .flatten();
@@ -108,16 +112,15 @@ pub fn platform_sync(
           c.as_workspace().is_some_and(workspace_has_fullscreen)
         })
       });
-    let effective_workspace_slide =
-      workspace_slide.as_ref().filter(|_| {
-        !is_transitioning_from_fullscreen && !has_incoming_fullscreen
-      });
+    let effective_workspace_slide = workspace_slide
+      .as_ref()
+      .filter(|_| !suppress_animations && !has_incoming_fullscreen);
 
     redraw_containers(
       &focused_container,
       effective_workspace_slide,
       instant_accordion,
-      is_transitioning_from_fullscreen,
+      suppress_animations,
       state,
       config,
     )?;
