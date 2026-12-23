@@ -52,7 +52,7 @@ function SignFiles() {
 function DownloadZebarInstallers() {
   Write-Output "Downloading latest Zebar MSI's"
 
-  $latestRelease = 'https://api.github.com/repos/glzr-io/zebar/releases/latest'
+  $latestRelease = 'https://api.github.com/repos/zgndia/zebar/releases/latest'
   $latestInstallers = Invoke-RestMethod $latestRelease | % assets | ? name -like "*.msi"
 
   $latestInstallers | ForEach-Object {
