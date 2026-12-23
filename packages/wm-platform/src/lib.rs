@@ -38,6 +38,24 @@ pub use platform_impl::{
 pub use single_instance::*;
 pub use thread_bound::*;
 pub use window_listener::*;
+
+/// Stops Windows from creating "ghost" windows for this process.
+///
+/// Proxy overlay windows live on a thread that does not continuously pump
+/// a Win32 message queue, so Windows can otherwise substitute hit-testable
+/// "Not Responding" ghost windows that swallow desktop mouse input.
+///
+/// Call once before any window is created. No-op on non-Windows platforms.
+pub fn disable_window_ghosting() {
+  #[cfg(target_os = "windows")]
+  unsafe {
+    // SAFETY: No preconditions and no failure mode; affects only this
+    // process.
+    windows::Win32::UI::WindowsAndMessaging::DisableProcessWindowsGhosting(
+    );
+  }
+}
+
 // TODO: Avoid exposing `windows` crate types in the public API.
 #[cfg(target_os = "windows")]
 pub use windows::Win32::UI::WindowsAndMessaging::{

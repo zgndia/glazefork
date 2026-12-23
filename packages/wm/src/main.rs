@@ -62,6 +62,10 @@ fn main() -> anyhow::Result<()> {
     verbosity,
   } = app_command
   {
+    // Before any window exists: prevent Windows from substituting
+    // hit-testable "Not Responding" ghost windows for proxy overlays.
+    wm_platform::disable_window_ghosting();
+
     let rt = tokio::runtime::Runtime::new()?;
     let (event_loop, dispatcher) = EventLoop::new()?;
 
