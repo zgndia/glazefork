@@ -28,6 +28,7 @@ home = { workspace = true }
 image = "0.25"
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_ignored = "0.1"
 serde_yaml = "0.9"
 shell-util = "0.0"
 tokio = { workspace = true }
