@@ -120,13 +120,114 @@ animations:
     # Border color that 'glow' starts from.
     glow_color: '#ffffff'
 
+# Native custom window borders rendered via Direct2D + DirectComposition.
+# Enabled by default with animated gradients, glow, and drop shadow.
+# ** Exclusive to Windows.
+borders:
+  enabled: true
+  border_width: 2
+  border_offset: -1
+  # Allowed values: 'Auto', 'Square', 'Round', 'RoundSmall', or a number (px).
+  border_radius: 'Auto'
+  # Allowed values: 'AboveWindow', 'BelowWindow'.
+  border_z_order: 'AboveWindow'
+  follow_native_border: true
+  initialize_delay: 80
+  unminimize_delay: 80
+
+  active_color:
+    colors: ['#8dbcff', '#6a95e8']
+    direction: '45deg'
+
+  inactive_color:
+    colors: ['#3a4258', '#2a3042']
+    direction:
+      start: [0.0, 1.0]
+      end: [1.0, 0.0]
+
+  animations:
+    enabled: true
+    fps: 60
+    active:
+      - type: 'ReverseSpiral'
+        duration: 4000
+        easing: 'Linear'
+      - type: 'Fade'
+        duration: 220
+        easing: 'EaseInOutQuad'
+    inactive:
+      - type: 'Fade'
+        duration: 220
+        easing: 'EaseInOutQuad'
+
+  effects:
+    enabled: true
+    active:
+      - type: 'Glow'
+        blur: 4.0
+        spread: 0.0
+        opacity: 0.35
+      - type: 'Shadow'
+        blur: 2.0
+        spread: 0.0
+        opacity: 0.2
+        translation:
+          x: 0
+          y: 2
+    inactive: []
+
+  window_rules:
+    - match: 'Class'
+      name: 'Windows.UI.Core.CoreWindow'
+      enabled: false
+    - match: 'Class'
+      name: 'XamlExplorerHostIslandWindow'
+      enabled: false
+    - match: 'Process'
+      name: 'tacky-borders'
+      enabled: false
+    - match: 'Process'
+      name: 'zebar'
+      enabled: false
+    - match: 'Process'
+      name: 'glazewm'
+      enabled: false
+    - match: 'Process'
+      name: 'TranslucentTB'
+      enabled: false
+    - match: 'Process'
+      name: 'PowerToys.PowerLauncher'
+      enabled: false
+    - match: 'Process'
+      name: 'PowerToys.Peek.UI'
+      enabled: false
+    - match: 'Title'
+      name: 'Command Palette'
+      enabled: false
+    - match: 'Title'
+      name: 'komorebi-bar'
+      enabled: false
+    - match: 'Title'
+      name: 'keyviz'
+      enabled: false
+    - match: 'Title'
+      name: 'Picture-in-Picture'
+      enabled: false
+    - match: 'Process'
+      name: 'seelen-ui'
+      enabled: false
+    - match: 'Process'
+      name: 'FluentSearch'
+      enabled: false
+
 window_effects:
   # Visual effects to apply to the focused window.
   focused_window:
-    # Highlight the window with a colored border.
+    # Highlight the window with a 1px DWM colored border. Disabled by
+    # default because the native `borders:` engine renders custom borders.
     # ** Exclusive to Windows 11 due to API limitations.
     border:
-      enabled: true
+      enabled: false
       color: '#8dbcff'
 
     # Remove the title bar from the window's frame. Note that this can
@@ -151,7 +252,7 @@ window_effects:
   # Visual effects to apply to non-focused windows.
   other_windows:
     border:
-      enabled: true
+      enabled: false
       color: '#a1a1a1'
     hide_title_bar:
       enabled: false

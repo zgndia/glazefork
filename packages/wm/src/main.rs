@@ -150,6 +150,19 @@ async fn start_wm(
 
   let mut wm = WindowManager::new(&mut config, dispatcher.clone())?;
 
+  #[cfg(target_os = "windows")]
+  let mut border_manager = if config.value.borders.enabled {
+    match wm_platform::BorderManager::start(config.value.borders.clone()) {
+      Ok(manager) => Some(manager),
+      Err(err) => {
+        tracing::warn!("Failed to start native borders: {err}");
+        None
+      }
+    }
+  } else {
+    None
+  };
+
   let mut ipc_server = IpcServer::start().await?;
 
   // On Windows, start watcher process for restoring hidden windows on
@@ -299,6 +312,31 @@ async fn start_wm(
 
         if matches!(wm_event, WmEvent::UserConfigChanged { .. }) {
           grab_listener.configure(grab::settings(&config));
+          #[cfg(target_os = "windows")]
+          match (&mut border_manager, config.value.borders.enabled) {
+            (Some(manager), true) => {
+              if let Err(err) =
+                manager.reload(config.value.borders.clone())
+              {
+                tracing::warn!("Failed to reload native borders: {err}");
+              }
+            }
+            (Some(manager), false) => {
+              manager.stop();
+              border_manager = None;
+            }
+            (None, true) => {
+              match wm_platform::BorderManager::start(
+                config.value.borders.clone(),
+              ) {
+                Ok(manager) => border_manager = Some(manager),
+                Err(err) => {
+                  tracing::warn!("Failed to start native borders: {err}");
+                }
+              }
+            }
+            (None, false) => {}
+          }
         }
 
         // Update keybinding and mouse listeners on config changes.
@@ -360,6 +398,10 @@ async fn start_wm(
   }
 
   tracing::info!("Window manager shutting down.");
+  #[cfg(target_os = "windows")]
+  if let Some(mut manager) = border_manager.take() {
+    manager.stop();
+  }
   wm.cleanup(&mut config, &mut ipc_server);
   wm_platform::clear_cloak_journal();
 

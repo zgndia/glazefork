@@ -28,3 +28,4 @@ pub use tiling_layout::*;
 pub use utils::*;
 pub use window_state::*;
 pub use wm_event::*;
+pub use wm_platform::BordersConfig;

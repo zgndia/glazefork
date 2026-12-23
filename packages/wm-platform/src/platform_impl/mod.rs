@@ -8,8 +8,9 @@ mod platform;
 pub(crate) use platform::*;
 #[cfg(target_os = "windows")]
 pub use platform::{
-  dwm_flush, has_tacky_borders, set_current_thread_high_priority,
-  DwmProxyHandle, DwmProxyPool,
+  dwm_flush, has_custom_borders, has_tacky_borders,
+  is_native_borders_active, set_current_thread_high_priority,
+  BorderManager, DwmProxyHandle, DwmProxyPool,
 };
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos"),))]

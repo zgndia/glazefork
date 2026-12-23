@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use wm_platform::{
-  Color, CornerStyle, GrabModifier, Key, Keybinding, LengthValue,
-  OpacityValue, RectDelta,
+  BordersConfig, Color, CornerStyle, GrabModifier, Key, Keybinding,
+  LengthValue, OpacityValue, RectDelta,
 };
 
 use crate::{app_command::InvokeCommand, AnimationEasing, TilingLayout};
@@ -11,6 +11,7 @@ use crate::{app_command::InvokeCommand, AnimationEasing, TilingLayout};
 pub struct ParsedConfig {
   pub animations: AnimationsConfig,
   pub binding_modes: Vec<BindingModeConfig>,
+  pub borders: BordersConfig,
   pub gaps: GapsConfig,
   pub general: GeneralConfig,
   pub keybindings: Vec<KeybindingConfig>,
@@ -820,5 +821,95 @@ mod tests {
         .refresh_rate,
       None
     );
+  }
+
+  #[test]
+  fn parses_borders_defaults_and_casing_aliases() {
+    use wm_platform::{
+      BorderAnimEasing, BorderAnimType, BorderColorConfig,
+      BorderEffectType, BorderGradientDirection, BorderOffsetConfig,
+      BorderRadiusConfig, BorderZOrder,
+    };
+
+    let empty = parse("borders: {}");
+    assert!(empty.borders.enabled);
+    assert!((empty.borders.border_width - 2.0).abs() < f32::EPSILON);
+    assert_eq!(
+      empty.borders.border_offset,
+      BorderOffsetConfig::Uniform(-1)
+    );
+    assert_eq!(empty.borders.border_radius, BorderRadiusConfig::Auto);
+    assert_eq!(empty.borders.border_z_order, BorderZOrder::AboveWindow);
+    assert!(empty.borders.follow_native_border);
+    assert_eq!(empty.borders.initialize_delay, 80);
+    assert_eq!(empty.borders.unminimize_delay, 80);
+    assert_eq!(empty.borders.animations.fps, 60);
+    assert_eq!(empty.borders.animations.active.len(), 2);
+    assert_eq!(
+      empty.borders.animations.active[0].anim_type,
+      BorderAnimType::ReverseSpiral
+    );
+    assert_eq!(
+      empty.borders.animations.active[0].easing,
+      Some(BorderAnimEasing::Linear)
+    );
+    assert_eq!(empty.borders.effects.active.len(), 2);
+    assert_eq!(
+      empty.borders.effects.active[0].effect_type,
+      BorderEffectType::Glow
+    );
+    assert_eq!(
+      empty.borders.effects.active[1].effect_type,
+      BorderEffectType::Shadow
+    );
+    assert_eq!(empty.borders.window_rules.len(), 14);
+    assert!(matches!(
+      empty.borders.active_color,
+      BorderColorConfig::Gradient(ref g)
+        if g.colors == vec!["#8dbcff", "#6a95e8"]
+          && g.direction == BorderGradientDirection::Angle("45deg".to_string())
+    ));
+
+    let snake = parse(
+      "borders:
+  enabled: true
+  border_radius: 'round_small'
+  border_z_order: 'below_window'
+  animations:
+    active:
+      - type: 'reverse_spiral'
+        duration: 3000
+        easing: 'ease_in_out_quad'
+  effects:
+    active:
+      - type: 'glow'
+        blur: 5.0
+        opacity: 0.5
+",
+    );
+    assert_eq!(
+      snake.borders.border_radius,
+      BorderRadiusConfig::RoundSmall
+    );
+    assert_eq!(snake.borders.border_z_order, BorderZOrder::BelowWindow);
+    assert_eq!(
+      snake.borders.animations.active[0].anim_type,
+      BorderAnimType::ReverseSpiral
+    );
+    assert_eq!(
+      snake.borders.animations.active[0].easing,
+      Some(BorderAnimEasing::EaseInOutQuad)
+    );
+    assert_eq!(
+      snake.borders.effects.active[0].effect_type,
+      BorderEffectType::Glow
+    );
+    assert!((snake.borders.effects.active[0].std_dev - 5.0).abs() < 0.001);
+
+    let sample =
+      parse(include_str!("../../../resources/assets/sample-config.yaml"));
+    assert_eq!(sample.borders, empty.borders);
+    assert!(!sample.window_effects.focused_window.border.enabled);
+    assert!(!sample.window_effects.other_windows.border.enabled);
   }
 }

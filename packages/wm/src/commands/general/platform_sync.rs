@@ -21,7 +21,7 @@ use wm_common::{
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "windows")]
 use wm_platform::{
-  has_tacky_borders, Color, CornerStyle, NativeWindow, RectDelta,
+  has_custom_borders, Color, CornerStyle, NativeWindow, RectDelta,
   WS_CAPTION,
 };
 use wm_platform::{Rect, WindowId, WindowZOrder};
@@ -681,7 +681,7 @@ fn redraw_containers(
   let prev_focused_id =
     state.prev_effects_window.as_ref().map(CommonGetters::id);
   #[cfg(target_os = "windows")]
-  let tacky_borders_active = has_tacky_borders();
+  let tacky_borders_active = has_custom_borders();
   #[cfg(not(target_os = "windows"))]
   let tacky_borders_active = false;
   #[cfg(target_os = "windows")]
@@ -2780,7 +2780,7 @@ fn proxy_border_color(
     window,
     is_focused,
     config,
-    has_tacky_borders(),
+    has_custom_borders(),
   )
 }
 

@@ -1,3 +1,4 @@
+pub mod borders;
 pub(crate) mod cloak_guard;
 pub(crate) mod com;
 mod display;
@@ -11,6 +12,7 @@ mod native_window;
 mod single_instance;
 mod window_listener;
 
+pub use borders::{is_native_borders_active, BorderManager};
 pub(crate) use display::*;
 pub(crate) use display_listener::*;
 pub use dwm_proxy::*;

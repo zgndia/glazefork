@@ -78,6 +78,13 @@ pub fn set_current_thread_high_priority() {
   }
 }
 
+/// Returns `true` when either GlazeWM's native border engine or an
+/// external `tacky-borders` overlay is currently active.
+#[must_use]
+pub fn has_custom_borders() -> bool {
+  super::borders::is_native_borders_active() || has_tacky_borders()
+}
+
 /// Returns `true` when at least one `tacky-borders` overlay window is
 /// currently present on the desktop.
 #[must_use]
@@ -210,6 +217,9 @@ fn find_tacky_border(src_hwnd: HWND) -> Option<(HWND, u8)> {
 }
 
 fn hide_tacky_border(src_hwnd: HWND) -> Option<(HWND, u8)> {
+  if let Some(native) = super::borders::hide_native_border(src_hwnd) {
+    return Some(native);
+  }
   let (tb_hwnd, orig_alpha) = find_tacky_border(src_hwnd)?;
   unsafe { SetLayeredWindowAttributes(tb_hwnd, None, 0, LWA_ALPHA) }
     .ok()?;
@@ -469,7 +479,7 @@ impl DwmProxyPool {
       .flatten();
     let tacky_border_retries = if manage_tacky_border
       && tacky_border.is_none()
-      && has_tacky_borders()
+      && has_custom_borders()
     {
       0
     } else {

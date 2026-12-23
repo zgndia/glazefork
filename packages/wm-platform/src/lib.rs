@@ -35,8 +35,9 @@ pub use native_window::*;
 pub use platform_event::*;
 #[cfg(target_os = "windows")]
 pub use platform_impl::{
-  dwm_flush, has_tacky_borders, set_current_thread_high_priority,
-  DwmProxyHandle, DwmProxyPool,
+  dwm_flush, has_custom_borders, has_tacky_borders,
+  is_native_borders_active, set_current_thread_high_priority,
+  BorderManager, DwmProxyHandle, DwmProxyPool,
 };
 pub use single_instance::*;
 pub use thread_bound::*;
