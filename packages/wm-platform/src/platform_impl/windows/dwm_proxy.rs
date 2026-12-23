@@ -38,6 +38,23 @@ use windows::{
 
 use crate::{Color, NativeWindow, Rect};
 
+fn overlay_move_flags(size_changed: bool) -> SET_WINDOW_POS_FLAGS {
+  // Omit `SWP_NOSENDCHANGING`: `DeferWindowPos` rejects it with
+  // `ERROR_INVALID_PARAMETER` on Windows 11, which previously aborted
+  // every batched frame and leaked the `HDWP` USER object.
+  let mut flags =
+    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOREDRAW;
+  if !size_changed {
+    flags |= SWP_NOSIZE;
+  }
+  flags
+}
+
+fn individual_move_flags(
+  base_flags: SET_WINDOW_POS_FLAGS,
+) -> SET_WINDOW_POS_FLAGS {
+  base_flags | SWP_NOSENDCHANGING
+}
 const MAX_POOLED_OVERLAYS: usize = 8;
 const MAX_TACKY_BORDER_RETRIES: u8 = 3;
 const TACKY_BORDER_RETRY_INTERVAL: u8 = 8;
@@ -524,22 +541,13 @@ impl DwmProxyPool {
       || height != handle.last_rect.height().max(1);
 
     if rect_changed {
-      let mut flags = SWP_NOACTIVATE
-        | SWP_NOZORDER
-        | SWP_NOSENDCHANGING
-        | SWP_NOOWNERZORDER
-        | SWP_NOREDRAW;
-      if !size_changed {
-        flags |= SWP_NOSIZE;
-      }
-
       self.pending_moves.push(PendingOverlayPos {
         overlay: handle.overlay,
         x: visible_rect.x(),
         y: visible_rect.y(),
         width,
         height,
-        flags,
+        flags: overlay_move_flags(size_changed),
       });
     }
 
@@ -591,7 +599,7 @@ impl DwmProxyPool {
               pos.y,
               pos.width,
               pos.height,
-              pos.flags,
+              individual_move_flags(pos.flags),
             );
           }
         }
@@ -604,7 +612,7 @@ impl DwmProxyPool {
         )]
         if let Ok(mut hdwp) = unsafe { BeginDeferWindowPos(count as i32) }
         {
-          batched = true;
+          let mut failed = false;
           for pos in &self.pending_moves {
             if let Ok(next) = unsafe {
               DeferWindowPos(
@@ -620,13 +628,15 @@ impl DwmProxyPool {
             } {
               hdwp = next;
             } else {
-              batched = false;
+              failed = true;
               break;
             }
           }
-          if batched {
-            let _ = unsafe { EndDeferWindowPos(hdwp) };
-          }
+          // Always end the transaction even after a failed
+          // `DeferWindowPos`: abandoning an `HDWP` leaks one permanent
+          // USER object per frame.
+          let ended = unsafe { EndDeferWindowPos(hdwp) }.is_ok();
+          batched = !failed && ended;
         }
 
         if !batched {
@@ -639,7 +649,7 @@ impl DwmProxyPool {
                 pos.y,
                 pos.width,
                 pos.height,
-                pos.flags,
+                individual_move_flags(pos.flags),
               );
             }
           }
@@ -785,7 +795,8 @@ extern "system" fn proxy_wnd_proc(
 mod tests {
   use super::{
     effective_thumbnail_opacity, format_tacky_suffix,
-    matches_tacky_border_title, matches_tacky_border_utf16,
+    individual_move_flags, matches_tacky_border_title,
+    matches_tacky_border_utf16, overlay_move_flags, SWP_NOSENDCHANGING,
   };
 
   #[test]
@@ -850,5 +861,13 @@ mod tests {
     ));
     assert!(!matches_tacky_border_title("Notepad", 0x001a_2b3c));
     assert!(!matches_tacky_border_title("", 0x001a_2b3c));
+  }
+
+  #[test]
+  fn defer_window_pos_flags_exclude_no_send_changing() {
+    let base = overlay_move_flags(true);
+    assert_eq!(base.0 & SWP_NOSENDCHANGING.0, 0);
+    assert_eq!(overlay_move_flags(false).0 & SWP_NOSENDCHANGING.0, 0);
+    assert_ne!(individual_move_flags(base).0 & SWP_NOSENDCHANGING.0, 0);
   }
 }
