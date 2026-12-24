@@ -15,16 +15,16 @@ use crate::{
 const SAMPLE_CONFIG: &str =
   include_str!("../../../resources/assets/sample-config.yaml");
 
-/// Lines of the sample config that only apply when Zebar is installed,
-/// paired with their replacements for when it isn't. The top gap leaves
-/// room for the Zebar bar.
-const ZEBAR_SAMPLE_LINES: [(&str, &str); 3] = [
+/// Lines of the sample config that only apply when ZeFork/Zebar is
+/// installed, paired with their replacements for when it isn't. The top
+/// gap leaves room for the status bar.
+const ZEFORK_SAMPLE_LINES: [(&str, &str); 3] = [
   (
-    "  startup_commands: ['shell-exec zebar']",
+    "  startup_commands: ['shell-exec zefork']",
     "  startup_commands: []",
   ),
   (
-    "  shutdown_commands: ['shell-exec taskkill /IM zebar.exe /F']",
+    "  shutdown_commands: ['shell-exec taskkill /IM zefork.exe /F']",
     "  shutdown_commands: []",
   ),
   ("    top: '60px'", "    top: '20px'"),
@@ -64,12 +64,24 @@ impl UserConfig {
   ///
   /// Creates a new config file from sample if it doesn't exist.
   pub fn new(config_path: Option<PathBuf>) -> anyhow::Result<Self> {
-    let default_config_path = home::home_dir()
-      .context("Unable to get home directory.")?
-      .join(".glzr/glazewm/config.yaml");
+    let home_dir =
+      home::home_dir().context("Unable to get home directory.")?;
+    let preferred_config = home_dir.join(".glazefork/config.yaml");
+    let legacy_config = home_dir.join(".glzr/glazewm/config.yaml");
+    let default_config_path =
+      if !preferred_config.exists() && legacy_config.exists() {
+        legacy_config
+      } else {
+        preferred_config
+      };
 
     let config_path = config_path
-      .or_else(|| env::var("GLAZEWM_CONFIG_PATH").ok().map(PathBuf::from))
+      .or_else(|| {
+        env::var("GLAZEFORK_CONFIG_PATH")
+          .or_else(|_| env::var("GLAZEWM_CONFIG_PATH"))
+          .ok()
+          .map(PathBuf::from)
+      })
       .unwrap_or(default_config_path);
 
     let (config_value, config_str) = Self::read(&config_path)?;
@@ -107,7 +119,7 @@ impl UserConfig {
       format!("Unable to create directory {}.", config_path.display())
     })?;
 
-    let sample_config = Self::sample_config(Self::is_zebar_installed());
+    let sample_config = Self::sample_config(Self::is_zefork_installed());
 
     fs::write(config_path, sample_config).with_context(|| {
       format!("Unable to write to {}.", config_path.display())
@@ -116,49 +128,54 @@ impl UserConfig {
     Ok(())
   }
 
-  /// Gets the sample config, with Zebar's startup commands and top gap
-  /// only if Zebar is installed.
+  /// Gets the sample config, with ZeFork's startup commands and top gap
+  /// only if ZeFork is installed.
   ///
-  /// Zebar is an opt-in install, so it shouldn't be launched (or have
+  /// ZeFork is an opt-in install, so it shouldn't be launched (or have
   /// space reserved for it) unless the user chose it.
-  fn sample_config(is_zebar_installed: bool) -> String {
-    if is_zebar_installed {
+  fn sample_config(is_zefork_installed: bool) -> String {
+    if is_zefork_installed {
       return SAMPLE_CONFIG.to_string();
     }
 
-    ZEBAR_SAMPLE_LINES.iter().fold(
+    ZEFORK_SAMPLE_LINES.iter().fold(
       SAMPLE_CONFIG.to_string(),
-      |config, (zebar_line, replacement)| {
-        config.replacen(zebar_line, replacement, 1)
+      |config, (bar_line, replacement)| {
+        config.replacen(bar_line, replacement, 1)
       },
     )
   }
 
-  /// Whether Zebar is installed, either on `PATH` or in its default
-  /// install location.
-  fn is_zebar_installed() -> bool {
-    let exe_name = if cfg!(target_os = "windows") {
-      "zebar.exe"
+  /// Whether ZeFork (or legacy Zebar) is installed, either on `PATH` or
+  /// in its default install location.
+  fn is_zefork_installed() -> bool {
+    let exe_names: &[&str] = if cfg!(target_os = "windows") {
+      &["zefork.exe", "zebar.exe"]
     } else {
-      "zebar"
+      &["zefork", "zebar"]
     };
 
     let is_on_path = env::var_os("PATH").is_some_and(|paths| {
-      env::split_paths(&paths).any(|dir| dir.join(exe_name).is_file())
+      env::split_paths(&paths)
+        .any(|dir| exe_names.iter().any(|exe| dir.join(exe).is_file()))
     });
 
-    let default_path = if cfg!(target_os = "windows") {
-      env::var_os("ProgramFiles").map(|program_files| {
-        PathBuf::from(program_files)
-          .join("glzr.io")
-          .join("Zebar")
-          .join(exe_name)
+    let default_paths: Vec<PathBuf> = if cfg!(target_os = "windows") {
+      env::var_os("ProgramFiles").map_or_else(Vec::new, |pf| {
+        let pf = PathBuf::from(pf);
+        vec![
+          pf.join("ZeFork").join("zefork.exe"),
+          pf.join("glzr.io").join("Zebar").join("zebar.exe"),
+        ]
       })
     } else {
-      Some(PathBuf::from("/Applications/Zebar.app"))
+      vec![
+        PathBuf::from("/Applications/ZeFork.app"),
+        PathBuf::from("/Applications/Zebar.app"),
+      ]
     };
 
-    is_on_path || default_path.is_some_and(|path| path.exists())
+    is_on_path || default_paths.iter().any(|path| path.exists())
   }
 
   pub fn reload(&mut self) -> anyhow::Result<()> {
@@ -314,10 +331,13 @@ impl UserConfig {
             .window_process
             .as_ref()
             .is_none_or(|match_type| {
-              // TODO: Temp fix for matching Zebar on both platforms with
-              // the same process name. Consider using lowercase for every
-              // `equals` match type.
-              if window_process == "Zebar" {
+              // TODO: Temp fix for matching ZeFork/Zebar on both
+              // platforms with the same process name. Consider using
+              // lowercase for every `equals` match type.
+              if window_process == "ZeFork" {
+                match_type.is_match("ZeFork")
+                  || match_type.is_match("zefork")
+              } else if window_process == "Zebar" {
                 match_type.is_match("Zebar")
                   || match_type.is_match("zebar")
               } else {
@@ -506,21 +526,17 @@ impl UserConfig {
 mod tests {
   use wm_common::ParsedConfig;
 
-  use super::{UserConfig, SAMPLE_CONFIG, ZEBAR_SAMPLE_LINES};
+  use super::{UserConfig, SAMPLE_CONFIG, ZEFORK_SAMPLE_LINES};
 
   #[test]
-  fn sample_config_has_each_zebar_line_once() {
-    for (zebar_line, _) in ZEBAR_SAMPLE_LINES {
-      assert_eq!(
-        SAMPLE_CONFIG.matches(zebar_line).count(),
-        1,
-        "{zebar_line}"
-      );
+  fn sample_config_has_each_zefork_line_once() {
+    for (bar_line, _) in ZEFORK_SAMPLE_LINES {
+      assert_eq!(SAMPLE_CONFIG.matches(bar_line).count(), 1, "{bar_line}");
     }
   }
 
   #[test]
-  fn sample_config_without_zebar_is_valid() {
+  fn sample_config_without_zefork_is_valid() {
     let config = UserConfig::sample_config(false);
 
     assert!(config.contains("startup_commands: []"));
@@ -529,7 +545,7 @@ mod tests {
   }
 
   #[test]
-  fn sample_config_with_zebar_is_unchanged() {
+  fn sample_config_with_zefork_is_unchanged() {
     assert_eq!(UserConfig::sample_config(true), SAMPLE_CONFIG);
   }
 

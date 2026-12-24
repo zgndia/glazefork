@@ -1,14 +1,14 @@
-# Contributing to GlazeWM (community fork)
+# Contributing to GlazeFork
 
-Thanks for your interest in improving [`zgndia/glazewm`](https://github.com/zgndia/glazewm) 💛
+Thanks for your interest in improving [`zgndia/glazefork`](https://github.com/zgndia/glazefork).
 
-This is a **Windows-first** community fork of [`glzr-io/glazewm`](https://github.com/glzr-io/glazewm) paired with [`zgndia/zebar`](https://github.com/zgndia/zebar). macOS support is inherited from upstream; Windows fixes and features take priority unless a co-maintainer adopts macOS.
+This is a **Windows-first** community fork of [`glzr-io/glazewm`](https://github.com/glzr-io/glazewm) paired with [`zgndia/zefork`](https://github.com/zgndia/zefork). macOS support is inherited from upstream; Windows fixes and features take priority unless a co-maintainer adopts macOS.
 
 There are three great ways to contribute:
 
-1. **Opening issues**: Found a bug or have a feature request? Open an [issue](https://github.com/zgndia/glazewm/issues/new/choose).
-2. **Helping triage & voting**: Join [GitHub Discussions](https://github.com/zgndia/glazewm/discussions) to vote on roadmap items and upstream PR ports, or add repro details to existing issues.
-3. **Submitting PRs**: Pick up a [`good first issue`](https://github.com/zgndia/glazewm/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/zgndia/glazewm/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) issue and open a PR against `main`.
+1. **Opening issues**: Found a bug or have a feature request? Open an [issue](https://github.com/zgndia/glazefork/issues/new/choose).
+2. **Helping triage & voting**: Join [GitHub Discussions](https://github.com/zgndia/glazefork/discussions) to vote on roadmap items and upstream PR ports, or add repro details to existing issues.
+3. **Submitting PRs**: Pick up a [`good first issue`](https://github.com/zgndia/glazefork/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/zgndia/glazefork/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) issue and open a PR against `main`.
 
 ## Pull requests & dev workflow
 
@@ -16,7 +16,7 @@ PRs don't require a corresponding issue, though dropping a quick comment on an e
 
 ### Compatibility & attribution contract
 
-- **Drop-in config compatibility:** Existing `%USERPROFILE%\.glzr\glazewm\config.yaml` files must continue to load without breaking. New visual or behavioral features should be opt-in where appropriate.
+- **Drop-in config compatibility:** Existing `%USERPROFILE%\.glazefork\config.yaml` and legacy `%USERPROFILE%\.glzr\glazewm\config.yaml` files must continue to load without breaking. New visual or behavioral features should be opt-in where appropriate.
 - **GPL-3.0 attribution:** When porting an upstream PR (from `glzr-io/glazewm`) or adapting third-party code, preserve original author credit and update `THIRD_PARTY_LICENSES.md` / `README.md` attribution as required under GPL-3.0.
 
 ### Setup
@@ -24,14 +24,14 @@ PRs don't require a corresponding issue, though dropping a quick comment on an e
 First fork, then clone the repo:
 
 ```shell
-git clone https://github.com/your-username/glazewm.git
-cd glazewm
+git clone https://github.com/your-username/glazefork.git
+cd glazefork
 ```
 
 This repo pins **nightly Rust** in [`rust-toolchain.toml`](rust-toolchain.toml). Install Rust via [rustup](https://rustup.rs/), then build and run without `--features ui_access` (UIAccess requires code signing and will fail to launch unsigned binaries):
 
 ```powershell
-cargo +nightly build --release -p wm -p wm-watcher -p wm-cli --bin glazewm --bin glazewm-watcher --bin glazewm-cli
+cargo +nightly build --release -p wm -p wm-watcher -p wm-cli --bin glazefork --bin glazefork-watcher --bin glazefork-cli
 ```
 
 Before opening a PR, run the CI checks locally:
@@ -42,7 +42,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --workspace --lib --bins --tests
 ```
 
-After making your changes, push to your fork and [submit a pull request](https://github.com/zgndia/glazewm/pulls) against `main`.
+After making your changes, push to your fork and [submit a pull request](https://github.com/zgndia/glazefork/pulls) against `main`.
 
 ### Tips
 
@@ -63,14 +63,14 @@ Knowledge of the entire codebase should never be required to make changes. The n
 GlazeWM is organized into several Rust crates:
 
 - `wm` (bin): Main application implementing the core window management logic.
-  - Gets installed to `C:\Program Files\glzr.io\GlazeWM\glazewm.exe`.
+  - Gets installed to `C:\Program Files\GlazeFork\glazefork.exe`.
 - `wm-cli` (bin/lib): CLI for interacting with the main application.
-  - Gets installed to `C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe` (added to `PATH`).
+  - Gets installed to `C:\Program Files\GlazeFork\cli\glazefork.exe` (added to `PATH`).
 - `wm-common` (lib): Shared types, utilities, and constants used across other crates (including `include:` YAML merging and config schemas).
 - `wm-ipc-client` (lib): WebSocket client library for IPC with the main application.
 - `wm-platform` (lib): Wrappers over platform-specific APIs (Win32, DWM, Direct2D/DirectComposition, hooks) — other crates don't call OS APIs directly.
 - `wm-watcher` (bin): Watchdog process that uncloaks windows if the main application exits unexpectedly.
-  - Gets installed alongside `glazewm.exe` as `glazewm-watcher.exe`.
+  - Gets installed alongside `glazefork.exe` as `glazefork-watcher.exe`.
 
 ### Fork-specific areas
 

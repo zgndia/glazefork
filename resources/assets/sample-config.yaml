@@ -1,13 +1,13 @@
 general:
   # Commands to run when the WM has started. This is useful for running a
   # script or launching another application.
-  # Example: `['shell-exec zebar']` launches Zebar. It's only added here on
-  # first launch if Zebar is installed.
-  startup_commands: ['shell-exec zebar']
+  # Example: `['shell-exec zefork']` launches ZeFork. It's only added here on
+  # first launch if ZeFork (or legacy Zebar) is installed.
+  startup_commands: ['shell-exec zefork']
 
   # Commands to run just before the WM is shutdown.
-  # Example: `['shell-exec taskkill /IM zebar.exe /F']` kills Zebar.
-  shutdown_commands: ['shell-exec taskkill /IM zebar.exe /F']
+  # Example: `['shell-exec taskkill /IM zefork.exe /F']` kills ZeFork.
+  shutdown_commands: ['shell-exec taskkill /IM zefork.exe /F']
 
   # Commands to run after the WM config is reloaded.
   config_reload_commands: []
@@ -187,7 +187,13 @@ borders:
       name: 'tacky-borders'
       enabled: false
     - match: 'Process'
+      name: 'zefork'
+      enabled: false
+    - match: 'Process'
       name: 'zebar'
+      enabled: false
+    - match: 'Process'
+      name: 'glazefork'
       enabled: false
     - match: 'Process'
       name: 'glazewm'
@@ -304,7 +310,8 @@ workspaces:
 window_rules:
   - commands: ['ignore']
     match:
-      # Ignores any Zebar windows.
+      # Ignores any ZeFork or legacy Zebar windows.
+      - window_process: { equals: 'zefork' }
       - window_process: { equals: 'zebar' }
 
       # Ignores picture-in-picture windows for browsers.

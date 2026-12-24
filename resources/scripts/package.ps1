@@ -52,34 +52,34 @@ function SignFiles() {
   ExitOnError
 }
 
-function DownloadZebarInstallers() {
-  Write-Output "Downloading latest Zebar MSI's"
+function DownloadZeforkInstallers() {
+  Write-Output "Downloading latest ZeFork MSI's"
 
-  $headers = @{ "User-Agent" = "glazewm-packager" }
+  $headers = @{ "User-Agent" = "glazefork-packager" }
   if (![string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
     $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN"
   }
 
-  $latestRelease = 'https://api.github.com/repos/zgndia/zebar/releases/latest'
+  $latestRelease = 'https://api.github.com/repos/zgndia/zefork/releases/latest'
   $latestInstallers = (Invoke-RestMethod -Uri $latestRelease -Headers $headers).assets | Where-Object { $_.name -like "*.msi" }
 
   $latestInstallers | ForEach-Object {
     $outFile = Join-Path "out" $_.name
 
-    # Rename the MSI files (e.g. `zebar-v3.3.2-x64.msi` -> `zebar-x64.msi`).
+    # Rename the MSI files (e.g. `zefork-v3.4.0-x64.msi` -> `zefork-x64.msi`).
     if ($_.name -like "*-x64.msi") {
-      $outFile = "out/zebar-x64.msi"
+      $outFile = "out/zefork-x64.msi"
     }
     elseif ($_.name -like "*-arm64.msi") {
-      $outFile = "out/zebar-arm64.msi"
+      $outFile = "out/zefork-arm64.msi"
     }
 
     Invoke-WebRequest -Uri $_.browser_download_url -Headers $headers -OutFile $outFile
   }
 
-  foreach ($requiredMsi in @("out/zebar-x64.msi", "out/zebar-arm64.msi")) {
+  foreach ($requiredMsi in @("out/zefork-x64.msi", "out/zefork-arm64.msi")) {
     if (!(Test-Path $requiredMsi)) {
-      throw "Missing required Zebar installer '$requiredMsi' from zgndia/zebar latest release."
+      throw "Missing required ZeFork installer '$requiredMsi' from zgndia/zefork latest release."
     }
   }
 }
@@ -96,7 +96,7 @@ function BuildExes() {
     $outDir = "out/$arch"
     $sourceDir = "target/$target/release"
 
-    $requiredExes = @("glazewm.exe", "glazewm-cli.exe", "glazewm-watcher.exe")
+    $requiredExes = @("glazefork.exe", "glazefork-cli.exe", "glazefork-watcher.exe")
     $sourcePaths = $requiredExes | ForEach-Object { "$sourceDir/$_" }
 
     # Build for the target if the executables do not exist.
@@ -167,7 +167,7 @@ function Package() {
   Write-Output "Creating output directory"
   New-Item -ItemType Directory -Force -Path "out" | Out-Null
 
-  DownloadZebarInstallers
+  DownloadZeforkInstallers
   BuildExes
   BuildInstallers
 }

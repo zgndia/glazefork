@@ -64,12 +64,12 @@ jobs:
             fi
           }
 
-          copy_if_exists "installer-universal.exe" "glazewm-$VERSION.exe"
-          copy_if_exists "installer-x64.msi" "standalone-glazewm-$VERSION-x64.msi"
-          copy_if_exists "installer-arm64.msi" "standalone-glazewm-$VERSION-arm64.msi"
-          copy_if_exists "installer-portable-x64.zip" "glazewm-$VERSION-portable-x64.zip"
-          copy_if_exists "installer-portable-arm64.zip" "glazewm-$VERSION-portable-arm64.zip"
-          copy_if_exists "installer-universal.dmg" "glazewm-$VERSION.dmg"
+          copy_if_exists "installer-universal.exe" "glazefork-$VERSION.exe"
+          copy_if_exists "installer-x64.msi" "standalone-glazefork-$VERSION-x64.msi"
+          copy_if_exists "installer-arm64.msi" "standalone-glazefork-$VERSION-arm64.msi"
+          copy_if_exists "installer-portable-x64.zip" "glazefork-$VERSION-portable-x64.zip"
+          copy_if_exists "installer-portable-arm64.zip" "glazefork-$VERSION-portable-arm64.zip"
+          copy_if_exists "installer-universal.dmg" "glazefork-$VERSION.dmg"
 
           if [ -z "$(ls -A release-assets)" ]; then
             echo "No release assets were found." >&2
@@ -97,12 +97,12 @@ jobs:
           fi
 
           ASSETS=()
-          [ -f "release-assets/glazewm-$VERSION.exe" ] && ASSETS+=("release-assets/glazewm-$VERSION.exe#$VERSION for Windows (standard, optional Zebar)")
-          [ -f "release-assets/standalone-glazewm-$VERSION-x64.msi" ] && ASSETS+=("release-assets/standalone-glazewm-$VERSION-x64.msi#$VERSION for Windows (standalone MSI, x64)")
-          [ -f "release-assets/standalone-glazewm-$VERSION-arm64.msi" ] && ASSETS+=("release-assets/standalone-glazewm-$VERSION-arm64.msi#$VERSION for Windows (standalone MSI, arm64)")
-          [ -f "release-assets/glazewm-$VERSION-portable-x64.zip" ] && ASSETS+=("release-assets/glazewm-$VERSION-portable-x64.zip#$VERSION for Windows (portable ZIP, x64)")
-          [ -f "release-assets/glazewm-$VERSION-portable-arm64.zip" ] && ASSETS+=("release-assets/glazewm-$VERSION-portable-arm64.zip#$VERSION for Windows (portable ZIP, arm64)")
-          [ -f "release-assets/glazewm-$VERSION.dmg" ] && ASSETS+=("release-assets/glazewm-$VERSION.dmg#$VERSION for macOS")
+          [ -f "release-assets/glazefork-$VERSION.exe" ] && ASSETS+=("release-assets/glazefork-$VERSION.exe#$VERSION for Windows (standard, optional ZeFork)")
+          [ -f "release-assets/standalone-glazefork-$VERSION-x64.msi" ] && ASSETS+=("release-assets/standalone-glazefork-$VERSION-x64.msi#$VERSION for Windows (standalone MSI, x64)")
+          [ -f "release-assets/standalone-glazefork-$VERSION-arm64.msi" ] && ASSETS+=("release-assets/standalone-glazefork-$VERSION-arm64.msi#$VERSION for Windows (standalone MSI, arm64)")
+          [ -f "release-assets/glazefork-$VERSION-portable-x64.zip" ] && ASSETS+=("release-assets/glazefork-$VERSION-portable-x64.zip#$VERSION for Windows (portable ZIP, x64)")
+          [ -f "release-assets/glazefork-$VERSION-portable-arm64.zip" ] && ASSETS+=("release-assets/glazefork-$VERSION-portable-arm64.zip#$VERSION for Windows (portable ZIP, arm64)")
+          [ -f "release-assets/glazefork-$VERSION.dmg" ] && ASSETS+=("release-assets/glazefork-$VERSION.dmg#$VERSION for macOS")
           ASSETS+=("release-assets/SHA256SUMS.txt#SHA-256 Checksums")
 
           gh release create "${ARGS[@]}" "${ASSETS[@]}"

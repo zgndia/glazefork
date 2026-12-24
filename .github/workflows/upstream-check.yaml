@@ -19,7 +19,7 @@ jobs:
         shell: bash
         run: |
           UPSTREAM="glzr-io/glazewm"
-          FORK="zgndia/glazewm"
+          FORK="zgndia/glazefork"
           TITLE="chore: sync upstream ${UPSTREAM} commits"
           COMPARE_URL="https://github.com/${FORK}/compare/main...glzr-io:glazewm:main"
 

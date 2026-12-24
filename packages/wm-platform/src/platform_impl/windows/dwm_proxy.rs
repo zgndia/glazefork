@@ -58,7 +58,7 @@ fn individual_move_flags(
 const MAX_POOLED_OVERLAYS: usize = 8;
 const MAX_TACKY_BORDER_RETRIES: u8 = 3;
 const TACKY_BORDER_RETRY_INTERVAL: u8 = 8;
-const PROXY_CLASS_NAME: PCWSTR = w!("GlazeWM_AnimProxy");
+const PROXY_CLASS_NAME: PCWSTR = w!("GlazeFork_AnimProxy");
 const TACKY_BORDER_CLASS_NAME: PCWSTR = w!("border");
 
 /// Blocks until the next DWM composition vblank.
@@ -78,7 +78,7 @@ pub fn set_current_thread_high_priority() {
   }
 }
 
-/// Returns `true` when either GlazeWM's native border engine or an
+/// Returns `true` when either GlazeFork's native border engine or an
 /// external `tacky-borders` overlay is currently active.
 #[must_use]
 pub fn has_custom_borders() -> bool {

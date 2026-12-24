@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Questions, Roadmap & Upstream PR Triage (Discussions)
-    url: https://github.com/zgndia/glazewm/discussions
+    url: https://github.com/zgndia/glazefork/discussions
     about: Ask config questions, share setups, and vote on roadmap / upstream PR ports.
-  - name: Companion status bar (zgndia/zebar)
-    url: https://github.com/zgndia/zebar/issues
-    about: Report status bar, starter pack, or CPU/GPU widget issues on zgndia/zebar.
+  - name: Companion status bar (zgndia/zefork)
+    url: https://github.com/zgndia/zefork/issues
+    about: Report status bar, starter pack, or CPU/GPU widget issues on zgndia/zefork.

@@ -1,20 +1,20 @@
 name: Bug report
-description: Report a bug in this community fork of GlazeWM
+description: Report a bug in GlazeFork (community fork of GlazeWM)
 title: "[bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug in `zgndia/glazewm`!
-        For questions or config help, use [GitHub Discussions](https://github.com/zgndia/glazewm/discussions).
+        Thanks for reporting a bug in `zgndia/glazefork`!
+        For questions or config help, use [GitHub Discussions](https://github.com/zgndia/glazefork/discussions).
 
   - type: input
     id: version
     attributes:
-      label: GlazeWM fork version
-      description: e.g. `v3.10.2` or commit SHA if built from source
-      placeholder: v3.10.2
+      label: GlazeFork version
+      description: e.g. `v3.11.0` or commit SHA if built from source
+      placeholder: v3.11.0
     validations:
       required: true
 
@@ -26,7 +26,7 @@ body:
         - Universal installer (.exe)
         - Standalone MSI (.msi)
         - Portable ZIP (.zip)
-        - Scoop (glzr/glazewm)
+        - Scoop (glazefork/glazefork)
         - Built from source
     validations:
       required: true
@@ -64,14 +64,14 @@ body:
     id: config
     attributes:
       label: Relevant config snippet
-      description: Relevant sections of `%USERPROFILE%\.glzr\glazewm\config.yaml` (redact anything private).
+      description: Relevant sections of `%USERPROFILE%\.glazefork\config.yaml` (or legacy `%USERPROFILE%\.glzr\glazewm\config.yaml`, redact anything private).
       render: yaml
 
   - type: textarea
     id: logs
     attributes:
       label: Relevant `errors.log` output
-      description: From `%USERPROFILE%\.glzr\glazewm\errors.log` (or output from `glazewm.exe start --verbose`).
+      description: From `%USERPROFILE%\.glazefork\errors.log` (or legacy `%USERPROFILE%\.glzr\glazewm\errors.log`, or `glazefork.exe start --verbose`).
       render: text
 
   - type: checkboxes
@@ -79,5 +79,5 @@ body:
     attributes:
       label: Fork confirmation
       options:
-        - label: I confirmed this happens on the `zgndia/glazewm` fork (not upstream `glzr-io/glazewm`).
+        - label: I confirmed this happens on `zgndia/glazefork` (not upstream `glzr-io/glazewm`).
           required: true

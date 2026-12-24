@@ -123,7 +123,7 @@ async fn start_wm(
     if !dispatcher.has_ax_permission(true) {
       anyhow::bail!(
         "Accessibility permissions are not granted. In System Preferences, \
-         go to Privacy & Security > Accessibility and enable GlazeWM."
+         go to Privacy & Security > Accessibility and enable GlazeFork."
       );
     }
   }
@@ -136,9 +136,8 @@ async fn start_wm(
 
   // Uncloak windows a previous crashed run left cloaked (before they are
   // populated), then journal cloaked windows for the next crash.
-  let cloak_journal_path = home::home_dir()
-    .context("Unable to get home directory.")?
-    .join(".glzr/glazewm/cloaked_windows.json");
+  let cloak_journal_path =
+    default_data_dir()?.join("cloaked_windows.json");
   let restored =
     wm_platform::recover_stranded_windows(&cloak_journal_path);
   if restored > 0 {
@@ -408,13 +407,28 @@ async fn start_wm(
   Ok(())
 }
 
+/// Resolves the default GlazeFork data/config directory.
+///
+/// Prefers `~/.glazefork`, falling back to legacy `~/.glzr/glazewm` when
+/// it already exists and `~/.glazefork` does not.
+fn default_data_dir() -> anyhow::Result<std::path::PathBuf> {
+  let home_dir =
+    home::home_dir().context("Unable to get home directory.")?;
+  let preferred = home_dir.join(".glazefork");
+  let legacy = home_dir.join(".glzr/glazewm");
+  if !preferred.exists() && legacy.exists() {
+    Ok(legacy)
+  } else {
+    Ok(preferred)
+  }
+}
+
 /// Initialize logging with the specified verbosity level.
 ///
-/// Error logs are saved to `~/.glzr/glazewm/errors.log`.
+/// Error logs are saved to `<data_dir>/errors.log` (`~/.glazefork` or
+/// legacy `~/.glzr/glazewm`).
 fn setup_logging(verbosity: &Verbosity) -> anyhow::Result<()> {
-  let error_log_dir = home::home_dir()
-    .context("Unable to get home directory.")?
-    .join(".glzr/glazewm/");
+  let error_log_dir = default_data_dir()?;
 
   let error_writer =
     tracing_appender::rolling::never(error_log_dir, "errors.log");
@@ -453,7 +467,7 @@ fn start_watcher_process() -> anyhow::Result<tokio::process::Child, Error>
   let watcher_path = env::current_exe()?
     .parent()
     .context("Failed to resolve path to the watcher process.")?
-    .join("glazewm-watcher");
+    .join("glazefork-watcher");
 
   Command::new(&watcher_path)
     .spawn()

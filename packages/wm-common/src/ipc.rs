@@ -6,25 +6,32 @@ use crate::{BindingModeConfig, ContainerDto, TilingDirection, WmEvent};
 pub const DEFAULT_IPC_PORT: u32 = 6123;
 
 /// Environment variable that overrides the port of the IPC server.
-pub const IPC_PORT_ENV_VAR: &str = "GLAZEWM_IPC_PORT";
+pub const IPC_PORT_ENV_VAR: &str = "GLAZEFORK_IPC_PORT";
+
+/// Legacy upstream environment variable fallback for IPC port override.
+pub const LEGACY_IPC_PORT_ENV_VAR: &str = "GLAZEWM_IPC_PORT";
 
 /// Gets the port of the IPC server.
 ///
 /// Used by both the WM and its clients, so they agree on the port.
 ///
-/// Returns the port in the `GLAZEWM_IPC_PORT` environment variable if it
-/// holds a valid port, and `DEFAULT_IPC_PORT` otherwise.
+/// Returns the port in `GLAZEFORK_IPC_PORT` (or legacy `GLAZEWM_IPC_PORT`)
+/// if it holds a valid port, and `DEFAULT_IPC_PORT` otherwise.
 ///
 /// Logs a warning if the variable is set but isn't a valid port.
 #[must_use]
 pub fn ipc_port() -> u32 {
-  let Ok(value) = std::env::var(IPC_PORT_ENV_VAR) else {
-    return DEFAULT_IPC_PORT;
+  let (env_name, value) = match std::env::var(IPC_PORT_ENV_VAR) {
+    Ok(val) => (IPC_PORT_ENV_VAR, val),
+    Err(_) => match std::env::var(LEGACY_IPC_PORT_ENV_VAR) {
+      Ok(val) => (LEGACY_IPC_PORT_ENV_VAR, val),
+      Err(_) => return DEFAULT_IPC_PORT,
+    },
   };
 
   parse_ipc_port(&value).unwrap_or_else(|| {
     tracing::warn!(
-      "Ignoring invalid {IPC_PORT_ENV_VAR} value '{value}', using port {DEFAULT_IPC_PORT}."
+      "Ignoring invalid {env_name} value '{value}', using port {DEFAULT_IPC_PORT}."
     );
     DEFAULT_IPC_PORT
   })

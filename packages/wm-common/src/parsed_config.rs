@@ -863,7 +863,7 @@ mod tests {
       empty.borders.effects.active[1].effect_type,
       BorderEffectType::Shadow
     );
-    assert_eq!(empty.borders.window_rules.len(), 14);
+    assert_eq!(empty.borders.window_rules.len(), 16);
     assert!(matches!(
       empty.borders.active_color,
       BorderColorConfig::Gradient(ref g)

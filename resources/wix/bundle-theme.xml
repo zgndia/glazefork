@@ -54,7 +54,7 @@
         VisibleCondition="WixStdBAShowVersion"
       >#(loc.InstallVersion)</Label>
       <Checkbox
-        Name="Custom_InstallGlazeWM"
+        Name="Custom_InstallGlazeFork"
         X="185"
         Y="180"
         Width="-11"
@@ -62,37 +62,37 @@
         TabStop="yes"
         FontId="6"
         EnableCondition="0=1"
-      >#(loc.CustomInstallGlazeWM)</Checkbox>
+      >#(loc.CustomInstallGlazeFork)</Checkbox>
       <Hypertext
         X="204"
         Y="200"
         Width="-11"
         Height="20"
         FontId="3"
-      >#(loc.CustomInstallGlazeWMHint)</Hypertext>
+      >#(loc.CustomInstallGlazeForkHint)</Hypertext>
       <Checkbox
-        Name="Custom_InstallZebar"
+        Name="Custom_InstallZeFork"
         X="185"
         Y="250"
         Width="-11"
         Height="17"
         TabStop="yes"
         FontId="6"
-      >#(loc.CustomInstallZebar)</Checkbox>
+      >#(loc.CustomInstallZeFork)</Checkbox>
       <Hypertext
         X="204"
         Y="270"
         Width="-11"
         Height="20"
         FontId="3"
-      >#(loc.CustomInstallZebarHint1)</Hypertext>
+      >#(loc.CustomInstallZeForkHint1)</Hypertext>
       <Label
         X="204"
         Y="290"
         Width="-11"
         Height="20"
         FontId="3"
-      >#(loc.CustomInstallZebarHint2)</Label>
+      >#(loc.CustomInstallZeForkHint2)</Label>
       <Button
         Name="OptionsButton"
         X="-171"

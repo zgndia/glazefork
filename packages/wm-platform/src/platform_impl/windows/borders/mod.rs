@@ -100,7 +100,7 @@ use crate::{
   BorderWindowRuleConfig, BordersConfig,
 };
 
-pub(crate) const BORDER_CLASS_NAME: PCWSTR = w!("GlazeWM_Border");
+pub(crate) const BORDER_CLASS_NAME: PCWSTR = w!("GlazeFork_Border");
 
 pub(crate) const WM_APP_LOCATIONCHANGE: u32 = WM_APP;
 pub(crate) const WM_APP_REORDER: u32 = WM_APP + 1;
@@ -124,7 +124,8 @@ fn current_shared() -> Option<Arc<BorderSharedState>> {
   active_shared_slot().read().ok()?.clone()
 }
 
-/// Returns `true` when GlazeWM's native border engine is currently active.
+/// Returns `true` when GlazeFork's native border engine is currently
+/// active.
 #[must_use]
 pub fn is_native_borders_active() -> bool {
   current_shared().is_some()
@@ -237,7 +238,7 @@ pub(crate) struct BorderSharedState {
 unsafe impl Send for BorderSharedState {}
 unsafe impl Sync for BorderSharedState {}
 
-/// Manages the lifecycle of GlazeWM's native Direct2D/DirectComposition
+/// Manages the lifecycle of GlazeFork's native Direct2D/DirectComposition
 /// border overlay windows.
 pub struct BorderManager {
   config: BordersConfig,
@@ -493,7 +494,7 @@ fn register_border_class() -> Result<(), String> {
     if RegisterClassExW(&raw const wnd_class) == 0 {
       let err = windows::core::Error::from_win32();
       if err.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-        return Err(format!("RegisterClassExW(GlazeWM_Border): {err}"));
+        return Err(format!("RegisterClassExW(GlazeFork_Border): {err}"));
       }
     }
   }

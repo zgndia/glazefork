@@ -19,12 +19,14 @@ async fn main() -> anyhow::Result<()> {
 
       // Main executable is either in the current directory (when running
       // debug/release builds) or in the parent directory when packaged.
-      let main_path =
-        [exe_dir.join("glazewm.exe"), exe_dir.join("../glazewm.exe")]
-          .into_iter()
-          .find(|path| path.exists() && *path != exe_path)
-          .and_then(|path| path.to_str().map(ToString::to_string))
-          .context("Failed to resolve path to the main executable.")?;
+      let main_path = [
+        exe_dir.join("glazefork.exe"),
+        exe_dir.join("../glazefork.exe"),
+      ]
+      .into_iter()
+      .find(|path| path.exists() && *path != exe_path)
+      .and_then(|path| path.to_str().map(ToString::to_string))
+      .context("Failed to resolve path to the main executable.")?;
 
       // UIAccess applications can't be started directly, so we need to use
       // CMD to start it. The start command is used to avoid a long-running

@@ -58,9 +58,9 @@ fn main() {
   // Set language to English (US).
   res.set_language(0x0409);
 
-  res.set("OriginalFilename", "glazewm.exe");
-  res.set("ProductName", "GlazeWM");
-  res.set("FileDescription", "GlazeWM");
+  res.set("OriginalFilename", "glazefork.exe");
+  res.set("ProductName", "GlazeFork");
+  res.set("FileDescription", "GlazeFork");
 
   let version_parts = env!("VERSION_NUMBER")
     .split('.')

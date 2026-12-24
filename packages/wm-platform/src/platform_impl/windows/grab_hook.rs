@@ -59,7 +59,7 @@ const WM_MASK_MODIFIERS: u32 = WM_APP + 1;
 const WM_CANCEL_GESTURE: u32 = WM_APP + 3;
 const WM_SYNC_CURSOR: u32 = WM_APP + 4;
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
-const CURSOR_CLASS_NAME: PCWSTR = w!("GlazeWM_GrabCursor");
+const CURSOR_CLASS_NAME: PCWSTR = w!("GlazeFork_GrabCursor");
 const CURSOR_WIN_SIZE: i32 = 256;
 
 static GESTURE_THREAD: AtomicU32 = AtomicU32::new(0);

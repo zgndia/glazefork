@@ -16,5 +16,5 @@
 - [ ] `cargo clippy --all-targets --all-features -- -D warnings` passes
 - [ ] `cargo test --workspace --lib --bins --tests` passes
 - [ ] Tested on Windows (specify Windows 10 or 11 above)
-- [ ] Existing `%USERPROFILE%\.glzr\glazewm\config.yaml` files remain backward-compatible (new visual/behavioral features are opt-in where appropriate)
+- [ ] Existing `%USERPROFILE%\.glazefork\config.yaml` and legacy `%USERPROFILE%\.glzr\glazewm\config.yaml` files remain backward-compatible
 - [ ] GPL-3.0 / third-party attribution included if porting an upstream PR or external code

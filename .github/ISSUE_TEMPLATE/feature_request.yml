@@ -1,13 +1,13 @@
 name: Feature request
-description: Propose a feature, upstream PR port, or improvement for zgndia/glazewm
+description: Propose a feature, upstream PR port, or improvement for zgndia/glazefork
 title: "[feat]: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for suggesting an improvement for `zgndia/glazewm`!
-        For open-ended brainstorming or roadmap votes, check [GitHub Discussions](https://github.com/zgndia/glazewm/discussions).
+        Thanks for suggesting an improvement for `zgndia/glazefork`!
+        For open-ended brainstorming or roadmap votes, check [GitHub Discussions](https://github.com/zgndia/glazefork/discussions).
 
   - type: textarea
     id: problem

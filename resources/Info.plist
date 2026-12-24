@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>GlazeWM</string>
+    <string>GlazeFork</string>
 
     <key>CFBundleDisplayName</key>
-    <string>GlazeWM</string>
+    <string>GlazeFork</string>
 
     <key>CFBundleIdentifier</key>
-    <string>io.glzr.glazewm</string>
+    <string>io.zgndia.glazefork</string>
 
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
@@ -24,7 +24,7 @@
     <string>????</string>
 
     <key>CFBundleExecutable</key>
-    <string>glazewm</string>
+    <string>glazefork</string>
 
     <key>CFBundleIconFile</key>
     <string>icon</string>
@@ -50,7 +50,7 @@
 
     <!-- Description for why accessibility permissions are needed. -->
     <key>NSAccessibilityUsageDescription</key>
-    <string>GlazeWM requires accessibility permissions to manage and arrange windows.</string>
+    <string>GlazeFork requires accessibility permissions to manage and arrange windows.</string>
 
     <key>LSArchitecturePriority</key>
     <array>
