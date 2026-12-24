@@ -9,6 +9,15 @@
   Windows (primary) · macOS (inherited) · GPL-3.0 · Fork of <a href="https://github.com/glzr-io/glazewm">glzr-io/glazewm</a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/zgndia/glazewm/releases/latest">
+    <img src="https://img.shields.io/github/v/release/zgndia/glazewm?label=Install%20Latest&amp;style=for-the-badge&amp;color=5c8dff&amp;logo=windows" alt="Install latest GlazeWM release">
+  </a>
+  <a href="#scoop">
+    <img src="https://img.shields.io/badge/Scoop-glzr%2Fglazewm-2b3446?style=for-the-badge" alt="Install via Scoop">
+  </a>
+</p>
+
 ---
 
 This unofficial fork builds on upstream [GlazeWM](https://github.com/glzr-io/glazewm) and incorporates [PR #1480](https://github.com/glzr-io/glazewm/pull/1480) (accordion layout and opt-in animation foundations by Alberto Delgado / [`@turutupa`](https://github.com/turutupa)), then adds `zgndia`'s original features: a vblank-paced `DwmFlush` and DWM-proxy animation engine, native Direct2D + DirectComposition window borders (rendering pipeline adapted from MIT-licensed [tacky-borders](https://github.com/luke-you/tacky-borders)), synchronous dwindle tiling, dynamic and special scratchpad workspaces, flashing-window urgency tracking, move-only grab-and-move, split YAML configs, and Windows crash recovery and stability fixes. It is configured in YAML, controlled by keyboard shortcuts or local WebSocket IPC, and ships as prebuilt Windows installers, portable ZIPs, and a Scoop bucket (or can be built from source with nightly Rust).
