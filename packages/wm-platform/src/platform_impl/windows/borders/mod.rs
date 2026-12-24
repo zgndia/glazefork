@@ -1,7 +1,11 @@
 //! Native Direct2D + DirectComposition window border engine.
 //!
 //! Design and rendering pipeline adapted from MIT-licensed
-//! `luke-you/tacky-borders` (<https://github.com/luke-you/tacky-borders>).
+//! `luke-you/tacky-borders`
+//! (<https://github.com/luke-you/tacky-borders>), Copyright (c) 2024
+//! luke-you. See `THIRD_PARTY_LICENSES.md` for the verbatim MIT
+//! permission notice. Distributed as part of `zgndia/glazewm` under GNU
+//! GPL v3.0 (`LICENSE.md`).
 
 mod animations;
 mod colors;
