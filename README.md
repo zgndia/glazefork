@@ -11,7 +11,7 @@
 
 ---
 
-This unofficial fork builds on upstream [GlazeWM](https://github.com/glzr-io/glazewm) and incorporates [PR #1480](https://github.com/glzr-io/glazewm/pull/1480) (accordion layout and opt-in animation foundations by Alberto Delgado / [`@turutupa`](https://github.com/turutupa)), then adds `zgndia`'s original features: a vblank-paced `DwmFlush` and DWM-proxy animation engine, native Direct2D + DirectComposition window borders (rendering pipeline adapted from MIT-licensed [tacky-borders](https://github.com/luke-you/tacky-borders)), synchronous dwindle tiling, dynamic and special scratchpad workspaces, flashing-window urgency tracking, move-only grab-and-move, split YAML configs, and Windows crash recovery and stability fixes. It is configured in YAML, controlled by keyboard shortcuts or local WebSocket IPC, and built from source with nightly Rust (no prebuilt fork releases are published yet).
+This unofficial fork builds on upstream [GlazeWM](https://github.com/glzr-io/glazewm) and incorporates [PR #1480](https://github.com/glzr-io/glazewm/pull/1480) (accordion layout and opt-in animation foundations by Alberto Delgado / [`@turutupa`](https://github.com/turutupa)), then adds `zgndia`'s original features: a vblank-paced `DwmFlush` and DWM-proxy animation engine, native Direct2D + DirectComposition window borders (rendering pipeline adapted from MIT-licensed [tacky-borders](https://github.com/luke-you/tacky-borders)), synchronous dwindle tiling, dynamic and special scratchpad workspaces, flashing-window urgency tracking, move-only grab-and-move, split YAML configs, and Windows crash recovery and stability fixes. It is configured in YAML, controlled by keyboard shortcuts or local WebSocket IPC, and ships as prebuilt Windows installers, portable ZIPs, and a Scoop bucket (or can be built from source with nightly Rust).
 
 ![Tiled browser and two stacked terminals managed by GlazeWM with gaps and a focused window border](resources/assets/screenshot.jpg)
 
@@ -75,7 +75,33 @@ Nine GPL-3.0 commits ([`f89ad991`](https://github.com/zgndia/glazewm/commit/f89a
 
 ## Install
 
-This fork does not publish prebuilt installers under `zgndia/glazewm` yet. [`rust-toolchain.toml`](rust-toolchain.toml) pins the **nightly** Rust toolchain (required for `#![feature(iterator_try_collect)]`).
+### Windows installer or portable ZIP
+
+Download the latest unsigned Windows release from [zgndia/glazewm Releases](https://github.com/zgndia/glazewm/releases/latest):
+
+- **Universal installer (`glazewm-v*.exe`):** installs GlazeWM with optional [`zgndia/zebar`](https://github.com/zgndia/zebar).
+- **Standalone MSI (`standalone-glazewm-v*-{x64,arm64}.msi`):** installs GlazeWM only.
+- **Portable ZIP (`glazewm-v*-portable-{x64,arm64}.zip`):** extract anywhere, keeping `glazewm-watcher.exe` in the same folder as `glazewm.exe`.
+- Verify downloads against the attached `SHA256SUMS.txt`. Because builds are currently unsigned, Windows SmartScreen may show a prompt on first run.
+
+Existing `%USERPROFILE%\.glzr\glazewm\config.yaml` files work as-is. Before upgrading or switching between this fork and upstream, exit any running instance cleanly:
+
+```powershell
+glazewm command wm-exit
+```
+
+### Scoop
+
+```powershell
+scoop bucket add glzr https://github.com/zgndia/scoop-glzr
+scoop install glzr/glazewm
+```
+
+To upgrade later, exit GlazeWM (`glazewm command wm-exit`) and run `scoop update glzr/glazewm`.
+
+### Build from source
+
+[`rust-toolchain.toml`](rust-toolchain.toml) pins the **nightly** Rust toolchain (required for `#![feature(iterator_try_collect)]`).
 
 1. Clone the fork and build the three Windows binaries:
 
@@ -312,7 +338,7 @@ Top-level CLI subcommands (`glazewm.exe` or `glazewm-cli.exe`): `start` (`-c`/`-
 
 ### Limits
 
-- **Nightly Rust build required:** no prebuilt releases are published on `zgndia/glazewm`; building requires `cargo +nightly`.
+- **Unsigned Windows prebuilts / nightly source builds:** prebuilt releases target Windows (`x64`/`arm64`, unsigned with `SHA256SUMS.txt` and `ui_access` disabled); building from source requires `cargo +nightly`.
 - **Co-located watcher binary:** `glazewm-watcher.exe` must remain in the same folder as `glazewm.exe`, or crash recovery falls back to startup journal recovery only.
 - **Move-only `grab_and_move`:** dragging never resizes windows and skips higher-privilege (admin/UIAccess) windows that a standard-privilege WM process cannot move.
 - **Flat `include:` structure:** included files cannot contain nested `include:` keys, self-includes, or duplicate entries, and duplicate non-mapping keys across files abort config loading.
