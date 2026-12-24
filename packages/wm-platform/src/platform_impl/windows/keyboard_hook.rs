@@ -1,15 +1,16 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use windows::Win32::{
   Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
   UI::{
     Input::KeyboardAndMouse::{
-      GetKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL,
-      VK_RMENU, VK_RSHIFT, VK_RWIN,
+      GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+      VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
     },
     WindowsAndMessaging::{
       CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
-      KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+      KBDLLHOOKSTRUCT, LLKHF_INJECTED, WH_KEYBOARD_LL, WM_KEYDOWN,
+      WM_SYSKEYDOWN,
     },
   },
 };
@@ -19,12 +20,107 @@ use crate::{Dispatcher, Key, KeyCode};
 /// Callback stored in [`HOOK`] for intercepting keyboard events.
 type HookCallback = Box<dyn Fn(KeyEvent) -> bool>;
 
+/// Number of tracked modifier virtual-key codes (left/right Win, Alt,
+/// Ctrl, Shift).
+const TRACKED_MODIFIERS: [u16; 8] = [
+  VK_LWIN.0,
+  VK_RWIN.0,
+  VK_LMENU.0,
+  VK_RMENU.0,
+  VK_LCONTROL.0,
+  VK_RCONTROL.0,
+  VK_LSHIFT.0,
+  VK_RSHIFT.0,
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ModifierState {
+  physically_held: bool,
+  injected_release: bool,
+}
+
+/// Tracks physical modifier holds across synthetic releases injected by
+/// key remappers (e.g. `PowerToys` Keyboard Manager).
+///
+/// When a remapper maps `Win+Q` -> `Alt+F4`, it sends a synthetic `LWin`
+/// key-up and keeps `LAlt` held until the next key arrives. If the user
+/// presses `T` while still physically holding `LWin`, both `GetKeyState`
+/// and `GetAsyncKeyState` report `Alt=true, Win=false`, which would
+/// falsely match `alt+t` and swallow the keypress before the remapper can
+/// unwind `LAlt` and fire `Win+T`.
+#[derive(Clone, Copy, Debug, Default)]
+struct ModifierTracker {
+  states: [ModifierState; TRACKED_MODIFIERS.len()],
+}
+
+impl ModifierTracker {
+  fn index_of(vk: u16) -> Option<usize> {
+    TRACKED_MODIFIERS.iter().position(|&tracked| tracked == vk)
+  }
+
+  fn record(&mut self, vk: u16, is_keypress: bool, is_injected: bool) {
+    let Some(idx) = Self::index_of(vk) else {
+      return;
+    };
+    let state = &mut self.states[idx];
+
+    match (is_injected, is_keypress) {
+      (false, true) => {
+        state.physically_held = true;
+        state.injected_release = false;
+      }
+      (false, false) => {
+        state.physically_held = false;
+        state.injected_release = false;
+      }
+      (true, false) => {
+        if state.physically_held {
+          state.injected_release = true;
+        }
+      }
+      (true, true) => {
+        state.injected_release = false;
+      }
+    }
+  }
+
+  fn is_effective_down(&mut self, vk: u16, os_down: bool) -> bool {
+    if os_down {
+      return true;
+    }
+
+    let Some(idx) = Self::index_of(vk) else {
+      return false;
+    };
+
+    let state = &mut self.states[idx];
+    if state.physically_held && state.injected_release {
+      return true;
+    }
+
+    // Auto-heal missed physical key-ups (e.g. across `Win+L` lock screen
+    // or UAC secure desktop transitions).
+    state.physically_held = false;
+    state.injected_release = false;
+    false
+  }
+
+  fn clear(&mut self) {
+    self.states = [ModifierState::default(); TRACKED_MODIFIERS.len()];
+  }
+}
+
 thread_local! {
   /// Stores the hook callback for the current thread.
   ///
   /// The hook callback is called for every keyboard event and returns
   /// `true` if the event should be intercepted.
   static HOOK: Cell<Option<HookCallback>> = Cell::default();
+
+  /// Tracks physical modifier holds across remapper-injected releases on
+  /// the hook thread.
+  static MODIFIERS: RefCell<ModifierTracker> =
+    const { RefCell::new(ModifierTracker { states: [ModifierState { physically_held: false, injected_release: false }; TRACKED_MODIFIERS.len()] }) };
 }
 
 /// A key event received from the keyboard hook.
@@ -75,7 +171,10 @@ impl KeyEvent {
   /// Gets whether the specified key is currently down using the raw key
   /// code.
   fn is_key_down_raw(key: u16) -> bool {
-    unsafe { (GetKeyState(key.into()) & 0x80) == 0x80 }
+    let os_down = unsafe { GetAsyncKeyState(i32::from(key)) < 0 };
+    MODIFIERS.with(|modifiers| {
+      modifiers.borrow_mut().is_effective_down(key, os_down)
+    })
   }
 }
 
@@ -139,6 +238,9 @@ impl KeyboardHook {
       HOOK.with(|state| {
         state.take();
       });
+      MODIFIERS.with(|modifiers| {
+        modifiers.borrow_mut().clear();
+      });
     });
 
     Ok(())
@@ -171,6 +273,13 @@ impl KeyboardHook {
     #[allow(clippy::cast_possible_truncation)]
     let is_keypress =
       wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+    let is_injected = (input.flags.0 & LLKHF_INJECTED.0) != 0;
+
+    MODIFIERS.with(|modifiers| {
+      modifiers
+        .borrow_mut()
+        .record(key_code.0, is_keypress, is_injected);
+    });
 
     super::grab_hook::mask_on_release(key_code.0, is_keypress);
 
@@ -210,5 +319,92 @@ impl KeyboardHook {
 impl Drop for KeyboardHook {
   fn drop(&mut self) {
     let _ = self.terminate();
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_LMENU, VK_LWIN, VK_T,
+  };
+
+  use super::ModifierTracker;
+
+  #[test]
+  fn keeps_physically_held_win_down_across_remapper_injected_release() {
+    let mut tracker = ModifierTracker::default();
+
+    // User physically presses LWin.
+    tracker.record(VK_LWIN.0, true, false);
+    assert!(tracker.is_effective_down(VK_LWIN.0, true));
+
+    // PowerToys handles Win+Q -> Alt+F4: injects LWin up, then LAlt down.
+    tracker.record(VK_LWIN.0, false, true);
+    tracker.record(VK_LMENU.0, true, true);
+
+    // On T keydown while LWin is still physically held, OS reports
+    // Alt=true, Win=false. Effective state must still report Win=true so
+    // `alt+t` is rejected as having an extra modifier.
+    assert!(tracker.is_effective_down(VK_LMENU.0, true));
+    assert!(tracker.is_effective_down(VK_LWIN.0, false));
+
+    // Once PowerToys unwinds LAlt and re-injects LWin down, the injected
+    // release flag clears cleanly.
+    tracker.record(VK_LMENU.0, false, true);
+    tracker.record(VK_LWIN.0, true, true);
+    assert!(!tracker.is_effective_down(VK_LMENU.0, false));
+    assert!(tracker.is_effective_down(VK_LWIN.0, true));
+
+    // Releasing physical LWin clears tracked state completely.
+    tracker.record(VK_LWIN.0, false, false);
+    assert!(!tracker.is_effective_down(VK_LWIN.0, false));
+  }
+
+  #[test]
+  fn physical_release_clears_injected_release_state() {
+    let mut tracker = ModifierTracker::default();
+
+    tracker.record(VK_LWIN.0, true, false);
+    tracker.record(VK_LWIN.0, false, true);
+    assert!(tracker.is_effective_down(VK_LWIN.0, false));
+
+    tracker.record(VK_LWIN.0, false, false);
+    assert!(!tracker.is_effective_down(VK_LWIN.0, false));
+  }
+
+  #[test]
+  fn auto_heals_missed_physical_keyup_when_not_injected_release() {
+    let mut tracker = ModifierTracker::default();
+
+    // Simulate Win+L lock screen: physical LWin down recorded, physical
+    // key-up dropped on the secure desktop.
+    tracker.record(VK_LWIN.0, true, false);
+    assert!(!tracker.is_effective_down(VK_LWIN.0, false));
+
+    // Subsequent queries remain healed even if an injected release arrives
+    // later.
+    tracker.record(VK_LWIN.0, false, true);
+    assert!(!tracker.is_effective_down(VK_LWIN.0, false));
+  }
+
+  #[test]
+  fn remapped_injected_modifier_reports_down_via_os_state() {
+    let mut tracker = ModifierTracker::default();
+
+    // E.g. CapsLock remapped to LAlt without physical LAlt keydown.
+    tracker.record(VK_LMENU.0, true, true);
+    assert!(tracker.is_effective_down(VK_LMENU.0, true));
+
+    tracker.record(VK_LMENU.0, false, true);
+    assert!(!tracker.is_effective_down(VK_LMENU.0, false));
+  }
+
+  #[test]
+  fn non_modifier_keys_pass_through_os_state_unchanged() {
+    let mut tracker = ModifierTracker::default();
+
+    tracker.record(VK_T.0, true, false);
+    assert!(tracker.is_effective_down(VK_T.0, true));
+    assert!(!tracker.is_effective_down(VK_T.0, false));
   }
 }
