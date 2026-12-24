@@ -14,6 +14,8 @@ pub struct NativeWindowProperties {
   pub is_resizable: bool,
   #[cfg(target_os = "windows")]
   pub shadow_borders: RectDelta,
+  pub min_tiling_width: Option<i32>,
+  pub min_tiling_height: Option<i32>,
 }
 
 impl TryFrom<&NativeWindow> for NativeWindowProperties {
@@ -31,6 +33,8 @@ impl TryFrom<&NativeWindow> for NativeWindowProperties {
       is_resizable: native_window.is_resizable()?,
       #[cfg(target_os = "windows")]
       shadow_borders: native_window.shadow_borders()?,
+      min_tiling_width: None,
+      min_tiling_height: None,
     })
   }
 }

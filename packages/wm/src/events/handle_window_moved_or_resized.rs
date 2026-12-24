@@ -401,7 +401,57 @@ pub fn handle_window_moved_or_resized(
           )?;
         }
       }
-      _ => {}
+      WindowState::Tiling
+        if window.display_state() == DisplayState::Shown =>
+      {
+        if let Ok(expected) = window.to_rect() {
+          let props = window.native_properties();
+          let next_min_w =
+            if (frame_position.x() - expected.x()).abs() <= 4 {
+              update_observed_min_size(
+                frame_position.width(),
+                expected.width(),
+                props.min_tiling_width,
+              )
+            } else {
+              MinSizeUpdate::Unchanged
+            };
+          let next_min_h =
+            if (frame_position.y() - expected.y()).abs() <= 4 {
+              update_observed_min_size(
+                frame_position.height(),
+                expected.height(),
+                props.min_tiling_height,
+              )
+            } else {
+              MinSizeUpdate::Unchanged
+            };
+
+          if next_min_w != MinSizeUpdate::Unchanged
+            || next_min_h != MinSizeUpdate::Unchanged
+          {
+            window.update_native_properties(|p| {
+              match next_min_w {
+                MinSizeUpdate::Set(w) => p.min_tiling_width = Some(w),
+                MinSizeUpdate::Clear => p.min_tiling_width = None,
+                MinSizeUpdate::Unchanged => {}
+              }
+              match next_min_h {
+                MinSizeUpdate::Set(h) => p.min_tiling_height = Some(h),
+                MinSizeUpdate::Clear => p.min_tiling_height = None,
+                MinSizeUpdate::Unchanged => {}
+              }
+            });
+
+            if let Some(parent) = window.parent() {
+              state
+                .pending_sync
+                .queue_containers_to_redraw(parent.tiling_children());
+            }
+          }
+        }
+      }
+      WindowState::Tiling | WindowState::Minimized => {}
     }
   }
 
@@ -563,6 +613,44 @@ fn update_drag_state(
   Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MinSizeUpdate {
+  Unchanged,
+  Set(i32),
+  Clear,
+}
+
+/// Updates an observed window minimum dimension when an app refuses to
+/// shrink to its expected tiled size (e.g. `WM_GETMINMAXINFO`), returning
+/// `MinSizeUpdate::Unchanged` when the constraint does not change so
+/// callers avoid redundant redraw loops.
+fn update_observed_min_size(
+  observed: i32,
+  expected: i32,
+  current_min: Option<i32>,
+) -> MinSizeUpdate {
+  const TOLERANCE_PX: i32 = 4;
+
+  if expected > 0 && observed > expected + TOLERANCE_PX {
+    if current_min.is_none_or(|m| (m - observed).abs() > 2) {
+      return MinSizeUpdate::Set(observed);
+    }
+    return MinSizeUpdate::Unchanged;
+  }
+
+  if let Some(m) = current_min {
+    if observed < m - 2 {
+      return if observed <= expected + 2 {
+        MinSizeUpdate::Clear
+      } else {
+        MinSizeUpdate::Set(observed)
+      };
+    }
+  }
+
+  MinSizeUpdate::Unchanged
+}
+
 /// Gets whether the window is in the corner of the monitor.
 fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
   // Visible portion of the window used when positioning windows in the
@@ -613,5 +701,34 @@ mod tests {
     let frame = Rect::from_xy(100, 100, 800, 600);
 
     assert!(!is_in_corner(&frame, &monitor));
+  }
+
+  #[test]
+  fn records_updates_and_clears_observed_min_size() {
+    use super::MinSizeUpdate;
+    assert_eq!(
+      super::update_observed_min_size(800, 620, None),
+      MinSizeUpdate::Set(800)
+    );
+    assert_eq!(
+      super::update_observed_min_size(800, 620, Some(800)),
+      MinSizeUpdate::Unchanged
+    );
+    assert_eq!(
+      super::update_observed_min_size(801, 620, Some(800)),
+      MinSizeUpdate::Unchanged
+    );
+    assert_eq!(
+      super::update_observed_min_size(700, 620, Some(800)),
+      MinSizeUpdate::Set(700)
+    );
+    assert_eq!(
+      super::update_observed_min_size(620, 620, Some(800)),
+      MinSizeUpdate::Clear
+    );
+    assert_eq!(
+      super::update_observed_min_size(622, 620, None),
+      MinSizeUpdate::Unchanged
+    );
   }
 }

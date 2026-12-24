@@ -132,6 +132,8 @@ impl NativeWindowProperties {
       class_name: String::new(),
       #[cfg(target_os = "windows")]
       shadow_borders: mock_border_delta(),
+      min_tiling_width: None,
+      min_tiling_height: None,
     }
   }
 }
