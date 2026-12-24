@@ -9,11 +9,12 @@ use crate::{
     set_focused_descendant, wrap_in_split_container,
   },
   models::{
-    DirectionContainer, Monitor, NonTilingWindow, SplitContainer,
-    TilingContainer, TilingWindow, WindowContainer,
+    Container, DirectionContainer, Monitor, NonTilingWindow,
+    SplitContainer, TilingContainer, TilingWindow, WindowContainer,
   },
   traits::{
-    CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
+    CommonGetters, PositionGetters, TilingDirectionGetters,
+    TilingSizeGetters, WindowGetters,
   },
   user_config::UserConfig,
   wm_state::WmState,
@@ -101,11 +102,17 @@ fn move_tiling_window(
     );
   }
 
-  // Attempt to move the window to workspace in given direction.
+  // Attempt to move the window to workspace in given direction. If there
+  // is no adjacent monitor and the workspace tiles are unevenly sized
+  // (e.g. after pulling a window out), equalize them to match COSMIC DE.
   if (has_matching_tiling_direction
     || window_to_move.tiling_siblings().count() == 0)
     && parent.is_workspace()
   {
+    if maybe_equalize_at_monitor_edge(&parent, direction, state)? {
+      return Ok(());
+    }
+
     return move_to_workspace_in_direction(
       &window_to_move.into(),
       direction,
@@ -123,6 +130,23 @@ fn move_tiling_window(
   });
 
   match target_ancestor {
+    // COSMIC DE semantics: moving perpendicularly in a flat 3+ tile row/
+    // column first pairs the window with an adjacent sibling (e.g. 3
+    // columns -> 2 columns with the neighbor split vertically) instead of
+    // jumping straight to a full-width top/bottom band.
+    None
+      if !has_matching_tiling_direction
+        && parent.tiling_layout() == TilingLayout::Tiles
+        && parent.tiling_children().count() >= 3 =>
+    {
+      pair_with_adjacent_sibling(
+        &window_to_move,
+        &parent,
+        direction,
+        state,
+        gaps_config,
+      )
+    }
     // If there is no suitable ancestor, then change the tiling direction
     // of the workspace.
     None => tile_beside_workspace_children(
@@ -140,6 +164,107 @@ fn move_tiling_window(
       state,
     ),
   }
+}
+
+/// Equalizes unevenly sized tiles in a workspace when pressing move
+/// against a monitor edge with no adjacent monitor.
+fn maybe_equalize_at_monitor_edge(
+  parent: &DirectionContainer,
+  direction: &Direction,
+  state: &mut WmState,
+) -> anyhow::Result<bool> {
+  let monitor = parent.monitor().context("No monitor.")?;
+  if state.monitor_in_direction(&monitor, direction)?.is_some()
+    || parent.tiling_layout() != TilingLayout::Tiles
+  {
+    return Ok(false);
+  }
+
+  let children = parent.tiling_children().collect::<Vec<_>>();
+  if children.len() <= 1 {
+    return Ok(false);
+  }
+
+  #[allow(clippy::cast_precision_loss)]
+  let equal_size = 1.0 / children.len() as f32;
+  if !children
+    .iter()
+    .any(|c| (c.tiling_size() - equal_size).abs() > 0.02)
+  {
+    return Ok(false);
+  }
+
+  equalize_tiling_children(&parent.clone().into());
+  state
+    .pending_sync
+    .queue_containers_to_redraw(parent.tiling_children());
+  Ok(true)
+}
+
+/// Resizes all direct tiling children of `parent` to equal fractions.
+fn equalize_tiling_children(parent: &Container) {
+  let children = parent.tiling_children().collect::<Vec<_>>();
+  if children.is_empty() {
+    return;
+  }
+  #[allow(clippy::cast_precision_loss)]
+  let equal_size = 1.0 / children.len() as f32;
+  for child in children {
+    child.set_tiling_size(equal_size);
+  }
+}
+
+/// Pairs `window_to_move` with an adjacent tiling sibling (preferring the
+/// previous sibling, falling back to the next) inside a new split oriented
+/// along `direction`, equalizing both the new split and `parent`.
+fn pair_with_adjacent_sibling(
+  window_to_move: &TilingWindow,
+  parent: &DirectionContainer,
+  direction: &Direction,
+  state: &mut WmState,
+  gaps_config: &GapsConfig,
+) -> anyhow::Result<()> {
+  let neighbor = window_to_move
+    .prev_siblings()
+    .find_map(|s| s.as_tiling_container().ok())
+    .or_else(|| {
+      window_to_move
+        .next_siblings()
+        .find_map(|s| s.as_tiling_container().ok())
+    })
+    .context("No adjacent sibling to pair with.")?;
+
+  let split_container = SplitContainer::new(
+    TilingDirection::from_direction(direction),
+    gaps_config.clone(),
+  );
+
+  wrap_in_split_container(
+    &split_container,
+    &parent.clone().into(),
+    &[neighbor],
+  )?;
+
+  let target_index = match direction {
+    Direction::Up | Direction::Left => 0,
+    Direction::Down | Direction::Right => 1,
+  };
+
+  move_container_within_tree(
+    &window_to_move.clone().into(),
+    &split_container.clone().into(),
+    target_index,
+    state,
+  )?;
+
+  equalize_tiling_children(&split_container.into());
+  equalize_tiling_children(&parent.clone().into());
+
+  state
+    .pending_sync
+    .queue_containers_to_redraw(parent.tiling_children());
+
+  Ok(())
 }
 
 /// Gets the next sibling `TilingWindow` or `SplitContainer` in the given
@@ -292,6 +417,19 @@ fn move_to_workspace_in_direction(
   Ok(())
 }
 
+/// Flattens `split` if it is still attached and now contains only one
+/// child (e.g. after moving a window out of a 2-window split).
+fn flatten_if_singleton(
+  split: Option<SplitContainer>,
+) -> anyhow::Result<()> {
+  if let Some(split) = split {
+    if !split.is_detached() && split.child_count() == 1 {
+      flatten_split_container(split)?;
+    }
+  }
+  Ok(())
+}
+
 /// Tiles the window next to the rest of its workspace, in the given
 /// direction.
 ///
@@ -340,6 +478,10 @@ fn tile_beside_workspace_children(
     .set_tiling_direction(TilingDirection::from_direction(direction));
   workspace.set_tiling_layout(TilingLayout::Tiles);
 
+  let old_split_parent = window_to_move
+    .parent()
+    .and_then(|parent| parent.as_split().cloned());
+
   let target_index = match direction {
     Direction::Left | Direction::Up => 0,
     _ => workspace.child_count(),
@@ -354,14 +496,23 @@ fn tile_beside_workspace_children(
     state,
   )?;
 
+  flatten_if_singleton(old_split_parent)?;
+
   // Workspace might have redundant split containers after the tiling
   // direction change. For example, V[H[1 2] 3] where container 3 is moved
   // up results in H[3 H[1 2]], and needs to be flattened to H[3 1 2].
   flatten_child_split_containers(&workspace.clone().into())?;
 
-  // Resize the window such that the split container and window are each
-  // 0.5.
-  resize_tiling_container(&window_to_move.into(), 0.5);
+  // Equalize 3+ flattened children (e.g. V[H[1 2] 3] -> H[3 1 2]) so the
+  // moved window doesn't dominate at 50% while siblings are squished to
+  // 25% each.
+  if workspace.tiling_children().count() > 2 {
+    equalize_tiling_children(&workspace.clone().into());
+  } else {
+    // Resize the window such that the split container and window are each
+    // 0.5.
+    resize_tiling_container(&window_to_move.into(), 0.5);
+  }
 
   state
     .pending_sync
@@ -393,6 +544,10 @@ fn insert_into_ancestor(
     _ => window_ancestor.index() + 1,
   };
 
+  let old_split_parent = window_to_move
+    .parent()
+    .and_then(|parent| parent.as_split().cloned());
+
   // Move the window into the container above.
   move_container_within_tree(
     &window_to_move.clone().into(),
@@ -400,6 +555,12 @@ fn insert_into_ancestor(
     target_index,
     state,
   )?;
+
+  flatten_if_singleton(old_split_parent)?;
+
+  if target_ancestor.tiling_layout() == TilingLayout::Tiles {
+    equalize_tiling_children(&target_ancestor.clone().into());
+  }
 
   state
     .pending_sync
@@ -566,7 +727,7 @@ mod tests {
   use crate::{
     commands::container::set_focused_descendant,
     models::{Container, Monitor, TilingWindow, Workspace},
-    traits::{CommonGetters, TilingDirectionGetters},
+    traits::{CommonGetters, TilingDirectionGetters, TilingSizeGetters},
     wm_state::WmState,
   };
 
@@ -748,5 +909,149 @@ mod tests {
     assert_eq!(workspace.tiling_layout(), TilingLayout::Accordion);
     assert!(workspace.children().iter().all(|child| !child.is_split()));
     assert_eq!(workspace.children().len(), 3);
+  }
+
+  fn assert_approx(actual: f32, expected: f32) {
+    assert!(
+      (actual - expected).abs() < 0.01,
+      "expected {expected}, got {actual}"
+    );
+  }
+
+  #[test]
+  fn cosmic_image1_left_swaps_with_neighbor() {
+    let (_monitor, workspace, windows) =
+      mock_workspace(3, TilingDirection::Horizontal, TilingLayout::Tiles);
+
+    move_window(&windows[2], &Direction::Left);
+
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Horizontal);
+    assert_eq!(
+      child_ids(&workspace.clone().into()),
+      window_ids(&[&windows[0], &windows[2], &windows[1]])
+    );
+  }
+
+  #[test]
+  fn cosmic_image1_down_pairs_with_previous_sibling_to_image3() {
+    let (_monitor, workspace, windows) =
+      mock_workspace(3, TilingDirection::Horizontal, TilingLayout::Tiles);
+
+    move_window(&windows[2], &Direction::Down);
+
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Horizontal);
+    let children = workspace.children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].id(), windows[0].id());
+    assert_approx(
+      children[0].as_tiling_container().unwrap().tiling_size(),
+      0.5,
+    );
+
+    let split = children[1].as_split().unwrap();
+    assert_eq!(split.tiling_direction(), TilingDirection::Vertical);
+    assert_approx(split.tiling_size(), 0.5);
+    assert_eq!(
+      child_ids(&split.clone().into()),
+      window_ids(&[&windows[1], &windows[2]])
+    );
+    assert_approx(windows[1].tiling_size(), 0.5);
+    assert_approx(windows[2].tiling_size(), 0.5);
+  }
+
+  #[test]
+  fn cosmic_image1_first_child_down_pairs_with_next_sibling() {
+    let (_monitor, workspace, windows) =
+      mock_workspace(3, TilingDirection::Horizontal, TilingLayout::Tiles);
+
+    move_window(&windows[0], &Direction::Down);
+
+    let children = workspace.children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[1].id(), windows[2].id());
+
+    let split = children[0].as_split().unwrap();
+    assert_eq!(split.tiling_direction(), TilingDirection::Vertical);
+    assert_eq!(
+      child_ids(&split.clone().into()),
+      window_ids(&[&windows[1], &windows[0]])
+    );
+  }
+
+  #[test]
+  fn cosmic_image3_down_again_produces_image4() {
+    let (_monitor, workspace, windows) =
+      mock_workspace(3, TilingDirection::Horizontal, TilingLayout::Tiles);
+
+    // Image 1 -> Image 3 -> Image 4
+    move_window(&windows[2], &Direction::Down);
+    move_window(&windows[2], &Direction::Down);
+
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Vertical);
+    let children = workspace.children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[1].id(), windows[2].id());
+    assert_approx(windows[2].tiling_size(), 0.5);
+
+    let top = children[0].as_split().unwrap();
+    assert_eq!(top.tiling_direction(), TilingDirection::Horizontal);
+    assert_eq!(
+      child_ids(&top.clone().into()),
+      window_ids(&[&windows[0], &windows[1]])
+    );
+  }
+
+  #[test]
+  fn cosmic_image3_left_flattens_and_equalizes_to_thirds() {
+    let (_monitor, workspace, windows) =
+      mock_workspace(3, TilingDirection::Horizontal, TilingLayout::Tiles);
+
+    move_window(&windows[2], &Direction::Down);
+    move_window(&windows[2], &Direction::Left);
+
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Horizontal);
+    assert_eq!(
+      child_ids(&workspace.clone().into()),
+      window_ids(&[&windows[0], &windows[2], &windows[1]])
+    );
+    for w in &windows {
+      assert_approx(w.tiling_size(), 1.0 / 3.0);
+    }
+  }
+
+  #[test]
+  fn cosmic_image4_left_flattens_and_equalizes_to_thirds() {
+    let (_monitor, workspace, windows) =
+      mock_workspace(3, TilingDirection::Horizontal, TilingLayout::Tiles);
+
+    move_window(&windows[2], &Direction::Down);
+    move_window(&windows[2], &Direction::Down);
+    move_window(&windows[2], &Direction::Left);
+
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Horizontal);
+    assert_eq!(
+      child_ids(&workspace.clone().into()),
+      window_ids(&[&windows[2], &windows[0], &windows[1]])
+    );
+    for w in &windows {
+      assert_approx(w.tiling_size(), 1.0 / 3.0);
+    }
+  }
+
+  #[test]
+  fn cosmic_image2_edge_move_equalizes_uneven_tiles() {
+    let (_monitor, workspace, windows) =
+      mock_workspace(3, TilingDirection::Horizontal, TilingLayout::Tiles);
+
+    windows[0].set_tiling_size(0.5);
+    windows[1].set_tiling_size(0.25);
+    windows[2].set_tiling_size(0.25);
+
+    move_window(&windows[0], &Direction::Left);
+
+    assert_eq!(workspace.children().len(), 3);
+    for w in &windows {
+      assert_approx(w.tiling_size(), 1.0 / 3.0);
+    }
   }
 }
