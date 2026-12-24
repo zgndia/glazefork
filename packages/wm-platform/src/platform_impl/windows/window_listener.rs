@@ -19,11 +19,12 @@ use windows::{
       Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
       WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, DispatchMessageW, GetAncestor,
-        GetMessageW, GetWindow, GetWindowLongPtrW, IsWindow, KillTimer,
-        PeekMessageW, PostThreadMessageW, RegisterShellHookWindow,
-        RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer,
-        SetWindowLongPtrW, TranslateMessage, EVENT_OBJECT_CLOAKED,
-        EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+        GetClassNameW, GetMessageW, GetWindow, GetWindowLongPtrW,
+        IsWindow, KillTimer, PeekMessageW, PostThreadMessageW,
+        RegisterShellHookWindow, RegisterWindowMessageW,
+        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+        TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE,
+        EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
@@ -165,11 +166,28 @@ unsafe fn restore_hwnd_opacity(hwnd: HWND) {
   }
 }
 
+/// Returns `true` for transient browser transition windows whose
+/// layered alpha animations must never be altered by pre-hiding.
+fn is_excluded_pre_hide_class(class_name: &str) -> bool {
+  class_name == "MozillaTransitionWindowClass"
+}
+
 /// Returns `true` if `handle` is a candidate top-level application window
 /// safe to pre-hide on `EVENT_OBJECT_CREATE`.
 unsafe fn should_pre_hide(handle: HWND) -> bool {
   if GetAncestor(handle, GA_ROOT) != handle {
     return false;
+  }
+
+  let mut class_buf = [0u16; 128];
+  let class_len = GetClassNameW(handle, &mut class_buf);
+  if class_len > 0 {
+    #[allow(clippy::cast_sign_loss)]
+    let class_name =
+      String::from_utf16_lossy(&class_buf[..class_len as usize]);
+    if is_excluded_pre_hide_class(&class_name) {
+      return false;
+    }
   }
 
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -675,5 +693,14 @@ mod tests {
     assert_eq!(expired, vec![old]);
     assert!(reg.take(fresh));
     assert!(!reg.take(old));
+  }
+
+  #[test]
+  fn excludes_gecko_transition_window_from_pre_hide() {
+    assert!(super::is_excluded_pre_hide_class(
+      "MozillaTransitionWindowClass"
+    ));
+    assert!(!super::is_excluded_pre_hide_class("MozillaWindowClass"));
+    assert!(!super::is_excluded_pre_hide_class("Chrome_WidgetWin_1"));
   }
 }

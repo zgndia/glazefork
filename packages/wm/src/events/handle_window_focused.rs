@@ -31,6 +31,13 @@ pub fn handle_window_focused(
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<()> {
+  #[cfg(target_os = "windows")]
+  if native_window.class_name().is_ok_and(|class_name| {
+    crate::commands::window::is_browser_transition_window(&class_name)
+  }) {
+    return Ok(());
+  }
+
   crate::grab::note_focused(state, native_window);
 
   let found_window = state.window_from_native(native_window);

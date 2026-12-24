@@ -123,6 +123,15 @@ fn is_companion_bar_window(process_name: &str, title: &str) -> bool {
     && !title.eq_ignore_ascii_case("Zebar Settings")
 }
 
+/// Returns `true` for transient browser transition windows that must
+/// never be managed or focused (e.g. Gecko's
+/// `MozillaTransitionWindowClass` fade overlay used when Firefox/Zen
+/// toggles HTML5 fullscreen).
+#[cfg(target_os = "windows")]
+pub(crate) fn is_browser_transition_window(class_name: &str) -> bool {
+  class_name == "MozillaTransitionWindowClass"
+}
+
 /// Checks if a window is manageable and retrieves its native properties.
 ///
 /// Returns `Ok(Some(properties))` if the window is manageable and its
@@ -153,6 +162,11 @@ fn check_is_manageable(
     &native_properties.process_name,
     &native_properties.title,
   ) {
+    return Ok(None);
+  }
+
+  #[cfg(target_os = "windows")]
+  if is_browser_transition_window(&native_properties.class_name) {
     return Ok(None);
   }
 
@@ -636,5 +650,15 @@ mod tests {
       "WindowsTerminal",
       "PowerShell"
     ));
+  }
+
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn browser_transition_window_detection_matches_gecko_overlay_only() {
+    assert!(super::is_browser_transition_window(
+      "MozillaTransitionWindowClass"
+    ));
+    assert!(!super::is_browser_transition_window("MozillaWindowClass"));
+    assert!(!super::is_browser_transition_window("Chrome_WidgetWin_1"));
   }
 }
