@@ -2,6 +2,7 @@
 #![allow(clippy::missing_errors_doc)]
 #![feature(iterator_try_collect)]
 
+#[cfg(any(target_os = "windows", test))]
 mod cloak_journal;
 mod dispatcher;
 mod display;
@@ -46,6 +47,10 @@ pub use window_listener::*;
 /// Starts journaling the windows cloaked by the WM to `path`, so that
 /// [`recover_stranded_windows`] can restore them after a crash. No-op on
 /// non-Windows platforms.
+#[cfg_attr(
+  not(target_os = "windows"),
+  allow(clippy::needless_pass_by_value)
+)]
 pub fn enable_cloak_journal(path: std::path::PathBuf) {
   #[cfg(target_os = "windows")]
   platform_impl::cloak_guard::enable(path);

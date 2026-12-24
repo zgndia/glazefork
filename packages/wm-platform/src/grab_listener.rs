@@ -1,3 +1,4 @@
+#[cfg(target_os = "windows")]
 use std::{
   collections::HashSet,
   sync::{
@@ -9,7 +10,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::{platform_impl, NativeWindow, Point, Rect, WindowId};
+#[cfg(target_os = "windows")]
+use crate::platform_impl;
+use crate::{NativeWindow, WindowId};
+#[cfg(any(target_os = "windows", test))]
+use crate::{Point, Rect};
 
 /// Modifier key that must be held for left-drag to grab and move a window.
 #[derive(
@@ -55,11 +60,13 @@ pub struct GrabSettings {
 }
 
 /// Pure state machine tracking a single move-only grab gesture.
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Default)]
 pub(crate) struct GrabTracker {
   held: Option<HeldGrab>,
 }
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Debug)]
 struct HeldGrab {
   window: WindowId,
@@ -68,12 +75,14 @@ struct HeldGrab {
   is_live: bool,
 }
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MoveOutcome {
   Pass,
   MoveWindow { window: WindowId, position: Point },
 }
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReleaseOutcome {
   Pass,
@@ -84,6 +93,7 @@ pub(crate) enum ReleaseOutcome {
   },
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl GrabTracker {
   pub(crate) fn holds_left(&self) -> bool {
     self.held.is_some()
@@ -161,6 +171,7 @@ impl GrabTracker {
   }
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) struct GrabShared {
   pub(crate) armed: AtomicBool,
   pub(crate) settings: Mutex<Option<GrabSettings>>,
@@ -170,6 +181,7 @@ pub(crate) struct GrabShared {
   pub(crate) event_tx: mpsc::UnboundedSender<GrabEvent>,
 }
 
+#[cfg(target_os = "windows")]
 impl GrabShared {
   pub(crate) fn tracker(&self) -> std::sync::MutexGuard<'_, GrabTracker> {
     self.tracker.lock().unwrap_or_else(PoisonError::into_inner)
@@ -253,6 +265,10 @@ impl GrabListener {
     }
   }
 
+  #[cfg_attr(
+    not(target_os = "windows"),
+    allow(clippy::needless_pass_by_value)
+  )]
   pub fn configure(&mut self, settings: Option<GrabSettings>) {
     #[cfg(target_os = "windows")]
     {
@@ -290,6 +306,10 @@ impl GrabListener {
     let _ = armed;
   }
 
+  #[cfg_attr(
+    not(target_os = "windows"),
+    allow(clippy::needless_pass_by_value)
+  )]
   pub fn set_windows(&self, windows: impl IntoIterator<Item = WindowId>) {
     #[cfg(target_os = "windows")]
     {
