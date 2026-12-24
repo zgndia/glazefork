@@ -14,6 +14,8 @@
   <a href="#scoop"><img src="https://img.shields.io/badge/Scoop-glazefork%2Fglazefork-0d244f?style=for-the-badge" alt="Install via Scoop"></a>
 </p>
 
+---
+
 GlazeFork (formerly `zgndia/glazewm`) builds on upstream [GlazeWM](https://github.com/glzr-io/glazewm) and incorporates [PR #1480](https://github.com/glzr-io/glazewm/pull/1480) (accordion layout and opt-in animation foundations by Alberto Delgado / [`@turutupa`](https://github.com/turutupa)). It adds a vblank-paced `DwmFlush` and DWM-proxy animation engine, native Direct2D + DirectComposition window borders (pipeline adapted from MIT-licensed [tacky-borders](https://github.com/luke-you/tacky-borders)), synchronous dwindle tiling, dynamic and scratchpad workspaces, flashing-window urgency tracking, move-only grab-and-move, split YAML configs, and Windows crash recovery.
 
 ![Tiled browser and two stacked terminals managed by GlazeFork with gaps and a focused window border](resources/assets/screenshot.jpg)
