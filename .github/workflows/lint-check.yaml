@@ -15,14 +15,15 @@ concurrency:
 
 jobs:
   lint-check:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          # MacOS (Apple Silicon)
-          - platform: macos-latest
-            target: aarch64-apple-darwin
           # Windows (x64)
+          # Note: macos-latest was removed because GitHub-hosted macOS
+          # runners stalled in queue (runner="", steps=0) and hit the
+          # 15-minute cancellation limit on consecutive runs.
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
 
