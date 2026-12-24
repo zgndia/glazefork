@@ -118,22 +118,27 @@ pub(crate) fn color_brush_from_config(
         return ColorBrush::default();
       }
 
+      #[allow(clippy::cast_precision_loss)]
       let denom = (grad.colors.len().saturating_sub(1)).max(1) as f32;
       let gradient_stops = grad
         .colors
         .iter()
         .enumerate()
-        .map(|(i, color)| D2D1_GRADIENT_STOP {
-          position: if grad.colors.len() == 1 {
+        .map(|(i, color)| {
+          #[allow(clippy::cast_precision_loss)]
+          let position = if grad.colors.len() == 1 {
             0.0
           } else {
             i as f32 / denom
-          },
-          color: if color == "accent" {
-            get_accent_color(is_active)
-          } else {
-            color_from_hex(color)
-          },
+          };
+          D2D1_GRADIENT_STOP {
+            position,
+            color: if color == "accent" {
+              get_accent_color(is_active)
+            } else {
+              color_from_hex(color)
+            },
+          }
         })
         .collect();
 
@@ -189,7 +194,10 @@ impl ColorBrush {
     match self {
       Self::Solid(solid) => unsafe {
         let brush = renderer
-          .CreateSolidColorBrush(&solid.color, Some(brush_properties))
+          .CreateSolidColorBrush(
+            &raw const solid.color,
+            Some(&raw const *brush_properties),
+          )
           .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
         solid.brush = Some(brush);
       },
@@ -206,8 +214,8 @@ impl ColorBrush {
           })?;
         let brush = renderer
           .CreateLinearGradientBrush(
-            &props,
-            Some(brush_properties),
+            &raw const props,
+            Some(&raw const *brush_properties),
             &stops,
           )
           .map_err(|e| format!("CreateLinearGradientBrush failed: {e}"))?;
@@ -333,6 +341,7 @@ fn read_hkcu_dword(
   value: windows::core::PCWSTR,
 ) -> Option<u32> {
   let mut data: u32 = 0;
+  #[allow(clippy::cast_possible_truncation)]
   let mut size = std::mem::size_of::<u32>() as u32;
   let status = unsafe {
     RegGetValueW(
@@ -364,9 +373,12 @@ fn get_accent_color(is_active: bool) -> D2D1_COLOR_F {
   )
   .map_or_else(D2D1_COLOR_F::default, |val| {
     // 0xAABBGGRR order.
-    let b = ((val & 0x00FF_0000) >> 16) as f32 / 255.0;
-    let g = ((val & 0x0000_FF00) >> 8) as f32 / 255.0;
-    let r = (val & 0x0000_00FF) as f32 / 255.0;
+    #[allow(clippy::cast_precision_loss)]
+    let (b, g, r) = (
+      ((val & 0x00FF_0000) >> 16) as f32 / 255.0,
+      ((val & 0x0000_FF00) >> 8) as f32 / 255.0,
+      (val & 0x0000_00FF) as f32 / 255.0,
+    );
     D2D1_COLOR_F { r, g, b, a: 1.0 }
   });
 

@@ -46,6 +46,7 @@ use crate::{
 #[cfg(target_os = "windows")]
 use crate::{models::DirectionContainer, traits::TilingSizeGetters};
 
+#[allow(clippy::too_many_lines)]
 pub fn platform_sync(
   state: &mut WmState,
   config: &UserConfig,
@@ -822,7 +823,11 @@ fn redraw_containers(
   Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(
+  clippy::too_many_lines,
+  clippy::too_many_arguments,
+  clippy::fn_params_excessive_bools
+)]
 fn reposition_window(
   window: &WindowContainer,
   hide_corner: HideCorner,
@@ -1958,6 +1963,7 @@ struct AnimatedEffects {
 /// Returns whether focus transitions should smoothly fade transparency
 /// between `focused_window` and `other_windows`.
 #[cfg(target_os = "windows")]
+#[allow(clippy::needless_pass_by_value)]
 fn should_animate_transparency_transition(
   display_state: DisplayState,
   window_state: &WindowState,
@@ -1978,6 +1984,7 @@ fn should_animate_transparency_transition(
 
 /// Applies unfocused window effects, smoothly fading out transparency when
 /// focus just moved away from this window.
+#[allow(clippy::too_many_lines)]
 fn apply_unfocused_window_effects(
   window: &WindowContainer,
   // LINT: `was_previously_focused` is only used on Windows.
@@ -2107,6 +2114,7 @@ fn apply_unfocused_window_effects(
 
 /// Applies focus effects to the focused window, animating them if focus
 /// has moved to it and a focus animation is configured.
+#[allow(clippy::too_many_lines)]
 fn apply_focused_window_effects(
   window: &WindowContainer,
   // LINT: `has_focus_changed` is only used on Windows.
@@ -2840,6 +2848,7 @@ enum TransparencyAction {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::fn_params_excessive_bools)]
 fn resolve_transparency_action(
   is_fullscreen_or_borderless: bool,
   is_transitioning_from_fullscreen: bool,

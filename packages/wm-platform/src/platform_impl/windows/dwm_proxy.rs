@@ -367,7 +367,7 @@ impl DwmProxyPool {
 
   /// Acquires a pooled overlay window and binds a live DWM thumbnail for
   /// `src` at `visible_rect`.
-  #[allow(clippy::too_many_arguments)]
+  #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
   pub fn acquire(
     &mut self,
     src: &NativeWindow,
@@ -384,7 +384,7 @@ impl DwmProxyPool {
 
     let pooled = match self.free_overlays.pop() {
       Some(overlay) => overlay,
-      None => self.create_overlay()?,
+      None => Self::create_overlay()?,
     };
     let overlay = pooled.hwnd;
     let cloak_managed = pooled.cloak_managed;
@@ -673,6 +673,7 @@ impl DwmProxyPool {
   /// Restores any hidden `tacky-borders` overlay, unregisters the
   /// thumbnail, hides/cloaks the overlay window, and returns it to the
   /// pool (or destroys it if the pool is full).
+  #[allow(clippy::needless_pass_by_value)]
   pub fn release(&mut self, handle: DwmProxyHandle) {
     if let Some((tb_hwnd, orig_alpha)) = handle.tacky_border {
       let _ = unsafe {
@@ -724,7 +725,7 @@ impl DwmProxyPool {
     true
   }
 
-  fn create_overlay(&self) -> Option<PooledOverlay> {
+  fn create_overlay() -> Option<PooledOverlay> {
     let hinstance = unsafe { GetModuleHandleW(None) }.ok()?;
     let hwnd = unsafe {
       CreateWindowExW(
@@ -747,14 +748,15 @@ impl DwmProxyPool {
       return None;
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     let round = DWMWCP_ROUND.0;
+    #[allow(clippy::cast_possible_truncation)]
+    let round_size = size_of::<i32>() as u32;
     unsafe {
       let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_WINDOW_CORNER_PREFERENCE,
         std::ptr::from_ref(&round).cast(),
-        size_of::<i32>() as u32,
+        round_size,
       );
     }
 

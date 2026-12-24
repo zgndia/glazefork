@@ -249,6 +249,7 @@ pub struct BorderManager {
 
 impl BorderManager {
   /// Starts the native border engine using `config`.
+  #[allow(clippy::too_many_lines)]
   pub fn start(config: BordersConfig) -> Result<Self, String> {
     if !config.enabled {
       return Ok(Self {
@@ -355,14 +356,13 @@ impl BorderManager {
             .borders
             .lock()
             .ok()
-            .map(|map| {
+            .map_or_else(Vec::new, |map| {
               map
                 .keys()
                 .map(|&k| HWND(k))
                 .filter(|&hwnd| !is_window(hwnd))
                 .collect()
-            })
-            .unwrap_or_default();
+            });
           for hwnd in dead {
             destroy_border_for_window(&poller_shared, hwnd);
           }
@@ -424,12 +424,10 @@ impl BorderManager {
       let _ = handle.join();
     }
 
-    let border_hwnds: Vec<HWND> = shared
-      .borders
-      .lock()
-      .ok()
-      .map(|map| map.values().map(|&v| HWND(v)).collect())
-      .unwrap_or_default();
+    let border_hwnds: Vec<HWND> =
+      shared.borders.lock().ok().map_or_else(Vec::new, |map| {
+        map.values().map(|&v| HWND(v)).collect()
+      });
 
     let thread_ids: HashSet<u32> = border_hwnds
       .iter()
@@ -457,6 +455,7 @@ impl BorderManager {
       let res =
         unsafe { WaitForMultipleObjects(&thread_handles, true, 1000) };
       let start = WAIT_OBJECT_0.0;
+      #[allow(clippy::cast_possible_truncation)]
       let end = start + thread_handles.len() as u32;
       if !(start..end).contains(&res.0) {
         tracing::warn!("Timed out waiting for border threads to exit.");
@@ -480,8 +479,10 @@ fn register_border_class() -> Result<(), String> {
   unsafe {
     let hinstance = GetModuleHandleW(None)
       .map_err(|e| format!("GetModuleHandleW: {e}"))?;
+    #[allow(clippy::cast_possible_truncation)]
+    let cb_size = std::mem::size_of::<WNDCLASSEXW>() as u32;
     let wnd_class = WNDCLASSEXW {
-      cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+      cbSize: cb_size,
       lpfnWndProc: Some(WindowBorder::s_wnd_proc),
       hInstance: hinstance.into(),
       lpszClassName: BORDER_CLASS_NAME,
@@ -544,7 +545,7 @@ extern "system" fn process_win_event(
 
   match event {
     EVENT_OBJECT_LOCATIONCHANGE => {
-      if id_child != CHILDID_SELF as i32 {
+      if id_child != CHILDID_SELF.cast_signed() {
         return;
       }
       if let Some(border) = get_border_for_window(&shared, hwnd) {
@@ -562,12 +563,10 @@ extern "system" fn process_win_event(
       if id_object != OBJID_CLIENT.0 {
         return;
       }
-      let borders: Vec<HWND> = shared
-        .borders
-        .lock()
-        .ok()
-        .map(|m| m.values().map(|&v| HWND(v)).collect())
-        .unwrap_or_default();
+      let borders: Vec<HWND> =
+        shared.borders.lock().ok().map_or_else(Vec::new, |m| {
+          m.values().map(|&v| HWND(v)).collect()
+        });
       for border in borders {
         if is_window_visible(border) {
           unsafe {
@@ -620,10 +619,11 @@ extern "system" fn process_win_event(
         }
       }
     }
-    EVENT_OBJECT_DESTROY => {
-      if id_object == OBJID_WINDOW.0 && id_child == CHILDID_SELF as i32 {
-        destroy_border_for_window(&shared, hwnd);
-      }
+    EVENT_OBJECT_DESTROY
+      if id_object == OBJID_WINDOW.0
+        && id_child == CHILDID_SELF.cast_signed() =>
+    {
+      destroy_border_for_window(&shared, hwnd);
     }
     _ => {}
   }
@@ -641,11 +641,8 @@ fn handle_foreground_event(
   };
   shared.active_window.store(next_active, Ordering::Relaxed);
 
-  let targets: Vec<HWND> = shared
-    .borders
-    .lock()
-    .ok()
-    .map(|map| {
+  let targets: Vec<HWND> =
+    shared.borders.lock().ok().map_or_else(Vec::new, |map| {
       map
         .iter()
         .filter_map(|(&src, &border)| {
@@ -653,8 +650,7 @@ fn handle_foreground_event(
           (is_window_visible(b) || src == next_active).then_some(b)
         })
         .collect()
-    })
-    .unwrap_or_default();
+    });
 
   for border in targets {
     unsafe {
@@ -688,8 +684,7 @@ fn show_border_for_window(shared: &Arc<BorderSharedState>, hwnd: HWND) {
     let is_initial = shared
       .initial_windows
       .lock()
-      .ok()
-      .is_some_and(|s| s.contains(&hwnd.0));
+      .is_ok_and(|s| s.contains(&hwnd.0));
     if let Some(cfg) = resolve_border_config(&shared.config, hwnd) {
       create_border_for_window(Arc::clone(shared), hwnd, cfg, is_initial);
     }
@@ -721,9 +716,8 @@ fn create_border_for_window(
 
       let tracking_hwnd = HWND(tracking_isize);
       let mut border = {
-        let mut map = match shared.borders.lock() {
-          Ok(m) => m,
-          Err(_) => return,
+        let Ok(mut map) = shared.borders.lock() else {
+          return;
         };
         if map.contains_key(&tracking_isize) {
           return;
@@ -893,7 +887,10 @@ pub(crate) fn is_window_arranged(hwnd: HWND) -> bool {
   let func = *FN_PTR.get_or_init(|| unsafe {
     let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
     let proc = GetProcAddress(user32, s!("IsWindowArranged"))?;
-    Some(std::mem::transmute::<_, IsWindowArrangedFn>(proc))
+    Some(std::mem::transmute::<
+      unsafe extern "system" fn() -> isize,
+      IsWindowArrangedFn,
+    >(proc))
   });
 
   func.is_some_and(|f| unsafe { f(hwnd) }.as_bool())
@@ -901,12 +898,14 @@ pub(crate) fn is_window_arranged(hwnd: HWND) -> bool {
 
 pub(crate) fn is_window_cloaked(hwnd: HWND) -> bool {
   let mut cloaked = 0u32;
+  #[allow(clippy::cast_possible_truncation)]
+  let cloaked_size = std::mem::size_of::<u32>() as u32;
   unsafe {
     DwmGetWindowAttribute(
       hwnd,
       DWMWA_CLOAKED,
       ptr::addr_of_mut!(cloaked).cast(),
-      std::mem::size_of::<u32>() as u32,
+      cloaked_size,
     )
   }
   .is_ok()
@@ -914,23 +913,27 @@ pub(crate) fn is_window_cloaked(hwnd: HWND) -> bool {
 }
 
 fn is_window_top_level(hwnd: HWND) -> bool {
-  let style =
-    unsafe { WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32) };
+  let style = unsafe {
+    WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE).cast_unsigned())
+  };
   !style.contains(WS_CHILD)
 }
 
 fn has_filtered_style(hwnd: HWND) -> bool {
-  let ex_style =
-    unsafe { WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) };
+  let ex_style = unsafe {
+    WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE).cast_unsigned())
+  };
   ex_style.contains(WS_EX_TOOLWINDOW)
     || ex_style.contains(WS_EX_NOACTIVATE)
 }
 
 pub(crate) fn has_native_border(hwnd: HWND) -> bool {
-  let style =
-    unsafe { WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32) };
-  let ex_style =
-    unsafe { WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) };
+  let style = unsafe {
+    WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE).cast_unsigned())
+  };
+  let ex_style = unsafe {
+    WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE).cast_unsigned())
+  };
   !style.contains(WS_MAXIMIZE) && ex_style.contains(WS_EX_WINDOWEDGE)
 }
 
@@ -940,7 +943,9 @@ fn get_window_title(hwnd: HWND) -> String {
   if len <= 0 {
     return String::new();
   }
-  String::from_utf16_lossy(&buf[..len as usize])
+  #[allow(clippy::cast_sign_loss)]
+  let len = len as usize;
+  String::from_utf16_lossy(&buf[..len])
 }
 
 fn get_window_class(hwnd: HWND) -> String {
@@ -966,6 +971,7 @@ fn get_window_process_name(hwnd: HWND) -> String {
   };
 
   let mut buf = [0u16; 260];
+  #[allow(clippy::cast_possible_truncation)]
   let mut size = buf.len() as u32;
   let ok = unsafe {
     QueryFullProcessImageNameW(
@@ -985,8 +991,7 @@ fn get_window_process_name(hwnd: HWND) -> String {
   let path = PathBuf::from(OsString::from_wide(&buf[..size as usize]));
   path
     .file_stem()
-    .map(|s| s.to_string_lossy().into_owned())
-    .unwrap_or_default()
+    .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
 }
 
 pub(crate) fn monitor_from_window(hwnd: HWND) -> HMONITOR {
@@ -1008,8 +1013,10 @@ pub(crate) fn get_dpi_for_monitor(
 pub(crate) fn get_monitor_info(
   monitor: HMONITOR,
 ) -> Result<MONITORINFO, String> {
+  #[allow(clippy::cast_possible_truncation)]
+  let cb_size = std::mem::size_of::<MONITORINFO>() as u32;
   let mut mi = MONITORINFO {
-    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+    cbSize: cb_size,
     ..Default::default()
   };
   if !unsafe { GetMonitorInfoW(monitor, &raw mut mi) }.as_bool() {
@@ -1024,6 +1031,7 @@ pub(crate) fn is_windows_11() -> bool {
     // Windows 11 is NT 10.0 build >= 22000; check CurrentBuildNumber via
     // registry to avoid adding Wdk feature dependency.
     let mut buf = [0u16; 32];
+    #[allow(clippy::cast_possible_truncation)]
     let mut size = (buf.len() * 2) as u32;
     let status = unsafe {
       windows::Win32::System::Registry::RegGetValueW(

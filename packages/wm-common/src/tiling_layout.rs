@@ -54,7 +54,7 @@ impl FromStr for TilingLayout {
     match unparsed {
       "tiles" => Ok(Self::Tiles),
       "accordion" => Ok(Self::Accordion),
-      _ => bail!("Not a valid tiling layout: {}", unparsed),
+      _ => bail!("Not a valid tiling layout: {unparsed}"),
     }
   }
 }

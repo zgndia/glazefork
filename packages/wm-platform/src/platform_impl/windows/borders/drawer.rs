@@ -400,6 +400,7 @@ impl BorderDrawer {
   ) -> Result<(), String> {
     self.last_render_time = Some(Instant::now());
 
+    #[allow(clippy::cast_precision_loss)]
     let half_stroke = self.stroke_width as f32 / 2.0;
     let stroke_rect = D2D1_ROUNDED_RECT {
       rect: D2D_RECT_F {
@@ -448,7 +449,7 @@ impl BorderDrawer {
         let mut point = POINT::default();
         let dxgi_surface: IDXGISurface = backend
           .d_comp_surface
-          .BeginDraw(None, &mut point)
+          .BeginDraw(None, &raw mut point)
           .map_err(|e| format!("BeginDraw(dcomp): {e}"))?;
         let target_bitmap = ctx
           .CreateBitmapFromDxgiSurface(
@@ -461,19 +462,21 @@ impl BorderDrawer {
         ctx.BeginDraw();
         ctx.Clear(None);
 
+        #[allow(clippy::cast_precision_loss)]
+        let stroke_width_f32 = self.stroke_width as f32;
         draw_stroke_layer(
           ctx,
           bottom,
           &stroke_rect,
           &bounds,
-          self.stroke_width as f32,
+          stroke_width_f32,
         )?;
         draw_stroke_layer(
           ctx,
           top,
           &stroke_rect,
           &bounds,
-          self.stroke_width as f32,
+          stroke_width_f32,
         )?;
 
         ctx
@@ -496,6 +499,7 @@ impl BorderDrawer {
     }
   }
 
+  #[allow(clippy::too_many_lines)]
   fn render_with_effects(
     &self,
     factory: &ID2D1Factory1,
@@ -580,7 +584,7 @@ impl BorderDrawer {
         let mut point = POINT::default();
         let dxgi_surface: IDXGISurface = backend
           .d_comp_surface
-          .BeginDraw(None, &mut point)
+          .BeginDraw(None, &raw mut point)
           .map_err(|e| format!("BeginDraw(dcomp fx): {e}"))?;
         let target_bitmap = ctx
           .CreateBitmapFromDxgiSurface(
@@ -655,8 +659,8 @@ impl BorderDrawer {
           let curr_active = self.active_color.get_opacity().unwrap_or(0.0);
           let curr_inactive =
             self.inactive_color.get_opacity().unwrap_or(0.0);
-          if curr_active != target_active
-            || curr_inactive != 1.0 - target_active
+          if (curr_active - target_active).abs() > f32::EPSILON
+            || (curr_inactive - (1.0 - target_active)).abs() > f32::EPSILON
           {
             self.animations.animate_fade(
               is_active,
@@ -673,6 +677,7 @@ impl BorderDrawer {
 
     self.last_anim_time = Some(Instant::now());
 
+    #[allow(clippy::cast_precision_loss)]
     let interval = 1.0 / self.animations.fps.max(1) as f32;
     let diff = render_elapsed.as_secs_f32() - interval;
     if update && (diff.abs() <= 0.001 || diff >= 0.0) {
@@ -697,7 +702,12 @@ unsafe fn draw_stroke_layer(
   }
   if let Some(brush) = color.get_brush() {
     if stroke_rect.radiusX == 0.0 {
-      ctx.DrawRectangle(&stroke_rect.rect, &brush, stroke_width, None);
+      ctx.DrawRectangle(
+        &raw const stroke_rect.rect,
+        &brush,
+        stroke_width,
+        None,
+      );
     } else {
       ctx.DrawRoundedRectangle(stroke_rect, &brush, stroke_width, None);
     }
@@ -729,7 +739,7 @@ unsafe fn fill_rounded_or_rect(
   brush: &ID2D1Brush,
 ) {
   if rect.radiusX == 0.0 {
-    ctx.FillRectangle(&rect.rect, brush);
+    ctx.FillRectangle(&raw const rect.rect, brush);
   } else {
     ctx.FillRoundedRectangle(rect, brush);
   }

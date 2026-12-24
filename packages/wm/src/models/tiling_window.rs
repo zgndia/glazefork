@@ -31,6 +31,7 @@ use crate::{
 #[derive(Clone)]
 pub struct TilingWindow(Rc<RefCell<TilingWindowInner>>);
 
+#[allow(clippy::struct_excessive_bools)]
 struct TilingWindowInner {
   id: Uuid,
   parent: Option<Container>,

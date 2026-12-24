@@ -481,10 +481,8 @@ fn on_message(msg: &MSG) {
           });
         }
       }
-      WM_SYNC_CURSOR => {
-        if !hook.shared.tracker().is_live() {
-          hook.hide_cursor();
-        }
+      WM_SYNC_CURSOR if !hook.shared.tracker().is_live() => {
+        hook.hide_cursor();
       }
       _ => {}
     }

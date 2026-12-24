@@ -73,7 +73,7 @@ impl std::fmt::Debug for AnimParams {
     f.debug_struct("AnimParams")
       .field("anim_type", &self.anim_type)
       .field("duration_ms", &self.duration_ms)
-      .finish()
+      .finish_non_exhaustive()
   }
 }
 
@@ -150,6 +150,11 @@ impl BorderAnimations {
     if self.timer.is_none()
       && (!self.active.is_empty() || !self.inactive.is_empty())
     {
+      #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+      )]
       let interval_ms =
         (1000.0 / self.fps.max(1) as f32).round().max(4.0) as u64;
       self.timer = Some(AnimationTimer::new(border_window, interval_ms));
@@ -203,6 +208,7 @@ impl BorderAnimations {
     elapsed: &Duration,
     params: &AnimParams,
   ) -> Result<(), String> {
+    const MAX_NEGATIVE: f32 = -f32::MIN_POSITIVE;
     let prev_active = active_color.get_opacity()?;
     let prev_inactive = inactive_color.get_opacity()?;
 
@@ -229,7 +235,6 @@ impl BorderAnimations {
       (eased - (1.0 - prev_inactive)).abs(),
     ) * direction;
 
-    const MAX_NEGATIVE: f32 = -f32::MIN_POSITIVE;
     let next_active = f32::max(prev_active + diff, MAX_NEGATIVE);
     let next_inactive = f32::max(prev_inactive - diff, MAX_NEGATIVE);
 
@@ -264,10 +269,10 @@ pub(crate) fn cubic_bezier(
   }
 
   Some(move |x: f32| {
-    if x1 == y1 && x2 == y2 {
+    if (x1 - y1).abs() < f32::EPSILON && (x2 - y2).abs() < f32::EPSILON {
       return x;
     }
-    if x == 0.0 || x == 1.0 {
+    if x == 0.0 || (x - 1.0).abs() < f32::EPSILON {
       return x;
     }
 
@@ -285,7 +290,7 @@ pub(crate) fn cubic_bezier(
       } else {
         t1 = t;
       }
-      t = (t0 + t1) / 2.0;
+      t = f32::midpoint(t0, t1);
     }
     de_casteljau(t, 0.0, y1, y2, 1.0)
   })

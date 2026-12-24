@@ -26,6 +26,7 @@ use crate::{
 #[derive(Clone)]
 pub struct NonTilingWindow(Rc<RefCell<NonTilingWindowInner>>);
 
+#[allow(clippy::struct_excessive_bools)]
 struct NonTilingWindowInner {
   id: Uuid,
   parent: Option<Container>,

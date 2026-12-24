@@ -194,6 +194,7 @@ pub struct AnimationSteps {
 
 /// Parameters for a GPU-composited DWM thumbnail proxy resize/move.
 #[cfg(target_os = "windows")]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ProxyMoveSpec {
   pub native: NativeWindow,
   pub from_visible: Rect,
@@ -251,6 +252,7 @@ struct ProxyAppearance {
   thumb_opacity: u8,
   restore_opacity: Option<u8>,
   border_color: Option<Color>,
+  #[allow(clippy::option_option)]
   restore_border_color: Option<Option<Color>>,
   appearance_overridden: bool,
 }
@@ -355,6 +357,7 @@ struct StepsDriverEntry {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::struct_excessive_bools)]
 struct ProxyDriverEntry {
   native: NativeWindow,
   from_visible: Rect,
@@ -469,6 +472,7 @@ impl DriverClient {
     cvar.notify_one();
   }
 
+  #[allow(clippy::too_many_arguments)]
   fn acquire_proxy_sync(
     &self,
     token: u64,
@@ -585,6 +589,7 @@ fn restore_window_opacity(
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 fn driver_thread_main(
   shared: Arc<(Mutex<DriverState>, Condvar)>,
   display_refresh_rate_bits: Arc<AtomicU32>,
@@ -1239,6 +1244,7 @@ impl WindowAnimations {
   /// Returns `false` if an immediate proxy could not be initialized (the
   /// caller should fall back to direct `SetWindowPos` animation).
   #[cfg(target_os = "windows")]
+  #[allow(clippy::too_many_lines)]
   pub fn start_proxy_move(
     &mut self,
     window_id: WindowId,
@@ -1490,6 +1496,7 @@ impl WindowAnimations {
   /// deferred-cloak exit proxy until Phase 1 finishes, leaving its live
   /// `thumb_opacity` and `border_color` untouched while it slides out.
   #[cfg(target_os = "windows")]
+  #[allow(clippy::option_option)]
   pub fn defer_proxy_exit_unfocus(
     &self,
     window_id: WindowId,

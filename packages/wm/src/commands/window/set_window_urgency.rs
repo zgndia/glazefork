@@ -187,7 +187,8 @@ mod tests {
     set_window_urgency(&win2_other_c, true, &mut state).expect("urgent");
     assert!(win2_other_c.is_urgent());
 
-    let config = UserConfig::from_parsed_for_test(Default::default());
+    let config =
+      UserConfig::from_parsed_for_test(wm_common::ParsedConfig::default());
     focus_workspace(
       WorkspaceTarget::Name("2".to_string()),
       &mut state,

@@ -71,6 +71,7 @@ fn read(
 }
 
 /// [`merge`] for files not parsed yet.
+#[cfg(test)]
 pub fn combine(files: &[ConfigFile]) -> anyhow::Result<LoadedConfig> {
   let documents = files
     .iter()
@@ -385,7 +386,7 @@ gaps:
 
     assert!(loaded.value.general.focus_follows_cursor);
     assert!(loaded.value.general.toggle_workspace_on_refocus);
-    assert!(loaded.unknown_keys.is_empty());
+    assert_eq!(loaded.unknown_keys, Vec::<String>::new());
   }
 
   #[test]

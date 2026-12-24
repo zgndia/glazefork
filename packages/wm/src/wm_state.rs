@@ -620,9 +620,7 @@ impl WmState {
         (previous_workspace_name, previous_workspace)
       }
       WorkspaceTarget::NextEmpty => {
-        if !origin_workspace.has_children() {
-          (None, None)
-        } else {
+        if origin_workspace.has_children() {
           let active_workspaces: Vec<_> = self
             .sorted_workspaces(config)
             .into_iter()
@@ -654,6 +652,8 @@ impl WmState {
           } else {
             (None, None)
           }
+        } else {
+          (None, None)
         }
       }
 

@@ -21,6 +21,7 @@ enum HiddenAction {
   Unmanage,
 }
 
+#[allow(clippy::fn_params_excessive_bools, clippy::needless_pass_by_value)]
 fn decide_hidden_action(
   hide_method: HideMethod,
   display_state: DisplayState,

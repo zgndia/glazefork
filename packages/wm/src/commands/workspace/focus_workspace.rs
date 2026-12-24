@@ -72,7 +72,7 @@ pub fn focus_workspace(
     for window in target_workspace
       .descendants()
       .filter_map(|container| container.as_window_container().ok())
-      .filter(|window| window.is_urgent())
+      .filter(WindowGetters::is_urgent)
     {
       crate::commands::window::set_window_urgency(&window, false, state)?;
     }

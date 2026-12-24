@@ -104,7 +104,7 @@ impl UserConfig {
       config_path.parent().context("Invalid config path.")?;
 
     fs::create_dir_all(parent_dir).with_context(|| {
-      format!("Unable to create directory {}.", &config_path.display())
+      format!("Unable to create directory {}.", config_path.display())
     })?;
 
     let sample_config = Self::sample_config(Self::is_zebar_installed());
@@ -462,6 +462,7 @@ impl UserConfig {
     &self,
     active_workspaces: &[Workspace],
   ) -> String {
+    #[allow(clippy::maybe_infinite_iter)]
     (1u64..)
       .map(|n| n.to_string())
       .find(|candidate| {

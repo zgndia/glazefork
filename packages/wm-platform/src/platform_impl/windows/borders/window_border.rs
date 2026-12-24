@@ -19,9 +19,9 @@ use windows::{
       Dwm::{
         DwmEnableBlurBehindWindow, DwmGetWindowAttribute,
         DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-        DWMWCP_ROUNDSMALL, DWM_BB_BLURREGION, DWM_BB_ENABLE,
-        DWM_BLURBEHIND, DWM_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DEFAULT, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+        DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+        DWM_WINDOW_CORNER_PREFERENCE,
       },
       Dxgi::{
         CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory6,
@@ -81,6 +81,7 @@ impl Drop for OwnedHwnd {
   }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct WindowBorder {
   pub(crate) border_hwnd: OwnedHwnd,
   pub(crate) tracking_hwnd: HWND,
@@ -199,7 +200,8 @@ impl WindowBorder {
           fTransitionOnMaximized: FALSE,
         };
       }
-      let res = DwmEnableBlurBehindWindow(self.border_hwnd.0, &bh);
+      let res =
+        DwmEnableBlurBehindWindow(self.border_hwnd.0, &raw const bh);
       if !hrgn.is_invalid() {
         let _ = DeleteObject(hrgn);
       }
@@ -220,6 +222,7 @@ impl WindowBorder {
   }
 
   fn apply_config(&mut self, dpi: u32) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     let stroke_width =
       (self.config.border_width * dpi as f32 / 96.0).round() as i32;
     let radius = self.compute_radius(stroke_width, dpi);
@@ -242,7 +245,9 @@ impl WindowBorder {
       if r == 0.0 {
         0.0
       } else {
-        r * dpi as f32 / 96.0 + (border_width as f32 / 2.0)
+        #[allow(clippy::cast_precision_loss)]
+        let scaled = r * dpi as f32 / 96.0 + (border_width as f32 / 2.0);
+        scaled
       }
     };
 
@@ -258,7 +263,6 @@ impl WindowBorder {
               0.0
             }
           }
-          DWMWCP_DONOTROUND => 0.0,
           DWMWCP_ROUND => adjusted(8.0),
           DWMWCP_ROUNDSMALL => adjusted(4.0),
           _ => 0.0,
@@ -305,8 +309,12 @@ impl WindowBorder {
     let pad = self.border_padding;
 
     Ok(D2D_SIZE_U {
-      width: (mw + sw * 2 + off.left + off.right + pad * 2).max(1) as u32,
-      height: (mh + sw * 2 + off.top + off.bottom + pad * 2).max(1) as u32,
+      width: (mw + sw * 2 + off.left + off.right + pad * 2)
+        .max(1)
+        .cast_unsigned(),
+      height: (mh + sw * 2 + off.top + off.bottom + pad * 2)
+        .max(1)
+        .cast_unsigned(),
     })
   }
 
@@ -331,6 +339,7 @@ impl WindowBorder {
     )
   }
 
+  #[allow(clippy::unnecessary_wraps)]
   fn init_border(&mut self, check_delay: u64) -> Result<(), String> {
     self.update_color(Some(check_delay));
     let _ = self.update_window_rect();
@@ -371,12 +380,14 @@ impl WindowBorder {
   }
 
   fn update_window_rect(&mut self) -> Result<(), String> {
+    #[allow(clippy::cast_possible_truncation)]
+    let rect_size = std::mem::size_of::<RECT>() as u32;
     let ok = unsafe {
       DwmGetWindowAttribute(
         self.tracking_hwnd,
         DWMWA_EXTENDED_FRAME_BOUNDS,
         ptr::addr_of_mut!(self.window_rect).cast(),
-        std::mem::size_of::<RECT>() as u32,
+        rect_size,
       )
     };
     if let Err(err) = ok {
@@ -462,13 +473,17 @@ impl WindowBorder {
   }
 
   fn compute_bounds(&self) -> D2D_RECT_F {
+    #[allow(clippy::cast_precision_loss)]
     let pad = self.border_padding as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let width = (self.window_rect.right - self.window_rect.left) as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let height = (self.window_rect.bottom - self.window_rect.top) as f32;
     D2D_RECT_F {
       left: pad,
       top: pad,
-      right: (self.window_rect.right - self.window_rect.left) as f32 - pad,
-      bottom: (self.window_rect.bottom - self.window_rect.top) as f32
-        - pad,
+      right: width - pad,
+      bottom: height - pad,
     }
   }
 
@@ -568,13 +583,14 @@ impl WindowBorder {
       }
     }
 
-    if !ptr.is_null() {
-      (*ptr).wnd_proc(window, message, wparam, lparam)
-    } else {
+    if ptr.is_null() {
       DefWindowProcW(window, message, wparam, lparam)
+    } else {
+      (*ptr).wnd_proc(window, message, wparam, lparam)
     }
   }
 
+  #[allow(clippy::too_many_lines)]
   unsafe fn wnd_proc(
     &mut self,
     window: HWND,
@@ -635,6 +651,8 @@ impl WindowBorder {
         );
       }
       WM_APP_REORDER => {
+        const MAX_BURST: u64 = 8;
+        const DEBOUNCE: Duration = Duration::from_millis(16);
         if !is_window(self.tracking_hwnd) {
           self.cleanup_and_quit();
           return LRESULT(0);
@@ -651,18 +669,19 @@ impl WindowBorder {
         .as_bool()
         {}
 
-        const MAX_BURST: u64 = 8;
-        const DEBOUNCE: Duration = Duration::from_millis(16);
         if let Some(last) = self.last_reorder_time {
           let elapsed = last.elapsed();
           if elapsed < DEBOUNCE {
             self.consecutive_reorders += 1;
             if self.consecutive_reorders >= MAX_BURST {
               if !self.is_debouncing_reorder {
+                #[allow(clippy::cast_possible_truncation)]
+                let timeout_ms =
+                  DEBOUNCE.saturating_sub(elapsed).as_millis() as u32;
                 SetTimer(
                   self.border_hwnd.0,
                   REORDER_TIMER_ID,
-                  (DEBOUNCE - elapsed).as_millis() as u32,
+                  timeout_ms,
                   None,
                 );
                 self.is_debouncing_reorder = true;
@@ -777,6 +796,7 @@ impl WindowBorder {
         }
       }
       WM_DPICHANGED => {
+        #[allow(clippy::cast_possible_truncation)]
         let new_dpi = u32::from((wparam.0 & 0xFFFF) as u16);
         if new_dpi != self.current_dpi && new_dpi > 0 {
           self.apply_config(new_dpi);
@@ -787,6 +807,7 @@ impl WindowBorder {
           let _ = self.render();
         }
       }
+      #[allow(clippy::cast_possible_truncation)]
       WM_DEVICECHANGE if wparam.0 as u32 == DBT_DEVNODES_CHANGED => {
         if let Ok(mut guard) = self.shared.directx_devices.write() {
           if let Some(devices) = guard.as_mut() {
@@ -799,6 +820,7 @@ impl WindowBorder {
       WM_APP_RECREATE_DRAWER => {
         let _ = self.recreate_drawer_if_needed();
       }
+      #[allow(clippy::cast_possible_truncation)]
       WM_POWERBROADCAST => match wparam.0 as u32 {
         PBT_APMSUSPEND => {
           self.drawer.animations.destroy_timer();
@@ -843,12 +865,15 @@ fn window_corner_preference(
   hwnd: HWND,
 ) -> Option<DWM_WINDOW_CORNER_PREFERENCE> {
   let mut pref = DWM_WINDOW_CORNER_PREFERENCE::default();
+  #[allow(clippy::cast_possible_truncation)]
+  let pref_size =
+    std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32;
   unsafe {
     DwmGetWindowAttribute(
       hwnd,
       DWMWA_WINDOW_CORNER_PREFERENCE,
       ptr::addr_of_mut!(pref).cast(),
-      std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+      pref_size,
     )
   }
   .ok()

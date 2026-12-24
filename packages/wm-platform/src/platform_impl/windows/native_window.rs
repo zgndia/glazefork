@@ -603,7 +603,7 @@ impl NativeWindow {
   }
 
   /// Makes the window opaque again if it was left fully transparent
-  /// (LWA_ALPHA of 0). Returns whether the alpha was restored.
+  /// (`LWA_ALPHA` of 0). Returns whether the alpha was restored.
   pub(crate) fn restore_zero_alpha(&self) -> bool {
     if !self.has_window_style_ex(WS_EX_LAYERED) {
       return false;
@@ -704,10 +704,8 @@ impl NativeWindow {
       is_on_top(HWND(handle))
     } else if z_order_hwnd == HWND_NOTOPMOST {
       !is_topmost(HWND(handle))
-    } else if z_order_hwnd.0 > 0 {
-      is_directly_behind(HWND(handle), z_order_hwnd)
     } else {
-      false
+      z_order_hwnd.0 > 0 && is_directly_behind(HWND(handle), z_order_hwnd)
     }
   }
 
@@ -889,6 +887,7 @@ impl NativeWindow {
   }
 
   /// Implements [`NativeWindowWindowsExt::layered_alpha_state`].
+  #[allow(clippy::option_option)]
   pub(crate) fn layered_alpha_state(&self) -> Option<Option<u8>> {
     if !self.has_window_style_ex(WS_EX_LAYERED) {
       return Some(None);

@@ -281,6 +281,7 @@ impl FadeEffect {
   }
 
   /// Draws a pre-quantized alpha byte.
+  #[allow(clippy::unused_self)]
   fn draw_alpha(
     &self,
     native: &NativeWindow,

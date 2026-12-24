@@ -46,6 +46,7 @@ impl EffectParams {
     dpi: u32,
   ) -> Self {
     const BASE_DPI: f32 = 96.0;
+    #[allow(clippy::cast_precision_loss)]
     let scale = dpi as f32 / BASE_DPI;
 
     Self {
@@ -181,6 +182,7 @@ impl BorderEffects {
   }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_command_list(
   backend: &V2RenderBackend,
   border_bitmap: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap1,
@@ -306,17 +308,21 @@ fn build_command_list(
     let composite = ctx
       .CreateEffect(&CLSID_D2D1Composite)
       .map_err(|e| format!("CreateEffect(Composite): {e}"))?;
+    #[allow(clippy::cast_possible_truncation)]
+    let effect_count = effect_nodes.len() as u32;
     composite
-      .SetInputCount(effect_nodes.len() as u32 + 1)
+      .SetInputCount(effect_count + 1)
       .map_err(|e| format!("composite.SetInputCount: {e}"))?;
 
     for (i, fx) in effect_nodes.iter().enumerate() {
       let out = fx
         .GetOutput()
         .map_err(|e| format!("effect[{i}].GetOutput: {e}"))?;
-      composite.SetInput(i as u32, &out, false);
+      #[allow(clippy::cast_possible_truncation)]
+      let index = i as u32;
+      composite.SetInput(index, &out, false);
     }
-    composite.SetInput(effect_nodes.len() as u32, border_bitmap, false);
+    composite.SetInput(effect_count, border_bitmap, false);
 
     ctx.BeginDraw();
     ctx.Clear(None);
@@ -367,6 +373,7 @@ unsafe fn create_dilate(
       &D2D1_MORPHOLOGY_MODE_DILATE.0.to_le_bytes(),
     )
     .map_err(|e| format!("morph mode: {e}"))?;
+  #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
   let dilation = (spread.round() as u32).max(1);
   morph
     .SetValue(

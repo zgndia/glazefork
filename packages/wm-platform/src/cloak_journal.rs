@@ -203,7 +203,7 @@ mod tests {
 
     journal.clear().unwrap();
     assert!(!path.exists());
-    assert!(journal.entries().is_empty());
+    assert_eq!(journal.entries(), [] as [CloakedEntry; 0]);
   }
 
   #[test]
@@ -227,11 +227,11 @@ mod tests {
   fn read_entries_tolerates_missing_and_corrupt_files() {
     let missing = temp_path("missing.json");
     let _ = fs::remove_file(&missing);
-    assert!(read_entries(&missing).is_empty());
+    assert_eq!(read_entries(&missing), Vec::<CloakedEntry>::new());
 
     let corrupt = temp_path("corrupt.json");
     fs::write(&corrupt, "{ not json").unwrap();
-    assert!(read_entries(&corrupt).is_empty());
+    assert_eq!(read_entries(&corrupt), Vec::<CloakedEntry>::new());
     fs::remove_file(&corrupt).unwrap();
   }
 
