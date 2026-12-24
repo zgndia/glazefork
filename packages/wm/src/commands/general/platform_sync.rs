@@ -29,8 +29,7 @@ use wm_platform::{Rect, WindowId, WindowZOrder};
 #[cfg(target_os = "windows")]
 use crate::animations::{
   effective_refresh_rate, focus_animation, has_transparency_focus_delta,
-  initial_placement_animation_steps, move_animation_steps,
-  settle_placement_steps, slide_start_frame,
+  move_animation_steps, settle_placement_steps, slide_start_frame,
   transparency_transition_animation, AnimationKind, FocusAnimation,
   ProxyExitSpec, ProxyMoveSpec, SlideSide,
 };
@@ -1138,10 +1137,10 @@ fn reposition_window(
               swp_flags |= SWP_FRAMECHANGED;
             }
 
-            // Newly managed visible windows animate quickly from their OS
-            // frame to their target tile (with a settle tail) instead of
-            // snapping abruptly after appearing. Hidden initial placements
-            // are positioned immediately.
+            // Newly managed visible windows pop and fade in at their
+            // target tile (with a settle tail) instead of gliding from
+            // their OS spawn frame. Hidden initial placements are
+            // positioned immediately.
             let is_initial_placement =
               window.has_pending_initial_placement();
             window.set_has_pending_initial_placement(false);
@@ -1233,8 +1232,13 @@ fn reposition_window(
                       border_color,
                       uncloak_on_start: proxy_stays_cloaked,
                       focus_on_start: proxy_stays_cloaked && is_focused,
-                      // Incoming windows slide in fully opaque.
-                      fade_in: false,
+                      // Newly managed windows fade and pop in at their
+                      // target tile; incoming workspace slides stay fully
+                      // opaque.
+                      fade_in: matches!(
+                        move_hint,
+                        MoveHint::InitialPlacement
+                      ),
                       started_at: matches!(
                         move_hint,
                         MoveHint::SlideIn(_)
@@ -1273,6 +1277,13 @@ fn reposition_window(
                   .set_window_pos(z_order, &rect, swp_flags)?;
               }
             } else {
+              // Avoid live SetWindowPos reflow for initial placements when
+              // proxy acquisition is unavailable; snap straight to target
+              // and let the settle guard hold the tile.
+              let move_start = move_start.filter(|_| {
+                !matches!(move_hint, MoveHint::InitialPlacement)
+              });
+
               let initial_swp_flags = if let Some(start) = &move_start {
                 // Avoid wiping client pixels when an animation is
                 // starting, and skip a redundant move/resize when starting
@@ -1307,57 +1318,31 @@ fn reposition_window(
                 stays_cloaked = !move_start.delay.is_zero()
                   && config.value.general.hide_method == HideMethod::Cloak;
 
-                if matches!(move_hint, MoveHint::InitialPlacement) {
-                  let move_duration = Duration::from_millis(u64::from(
+                let started_at =
+                  if matches!(move_hint, MoveHint::SlideIn(_)) {
+                    slide_started_at.unwrap_or_else(Instant::now)
+                  } else {
+                    Instant::now()
+                  };
+                animations.start_at(
+                  window.native().id(),
+                  AnimationKind::Move,
+                  started_at,
+                  Duration::from_millis(u64::from(
                     move_config.duration_ms,
-                  ));
-                  let total_duration =
-                    move_duration.max(INITIAL_PLACEMENT_SETTLE_DURATION);
-                  let move_fraction = move_duration.as_secs_f32()
-                    / total_duration.as_secs_f32();
-
-                  animations.start(
-                    window.native().id(),
-                    AnimationKind::Move,
-                    total_duration,
-                    AnimationEasing::Linear,
-                    window_animation_refresh_rate(window, config),
-                    initial_placement_animation_steps(
-                      window.native().clone(),
-                      move_start.from,
-                      &rect,
-                      move_start.animate_size,
-                      move_fraction,
-                      move_config.easing,
-                    ),
-                  );
-                } else {
-                  let started_at =
-                    if matches!(move_hint, MoveHint::SlideIn(_)) {
-                      slide_started_at.unwrap_or_else(Instant::now)
-                    } else {
-                      Instant::now()
-                    };
-                  animations.start_at(
-                    window.native().id(),
-                    AnimationKind::Move,
-                    started_at,
-                    Duration::from_millis(u64::from(
-                      move_config.duration_ms,
-                    )),
-                    move_config.easing,
-                    window_animation_refresh_rate(window, config),
-                    move_animation_steps(
-                      window.native().clone(),
-                      move_start.from,
-                      rect.clone(),
-                      move_start.animate_size,
-                      move_start.delay,
-                      stays_cloaked,
-                      stays_cloaked && is_focused,
-                    ),
-                  );
-                }
+                  )),
+                  move_config.easing,
+                  window_animation_refresh_rate(window, config),
+                  move_animation_steps(
+                    window.native().clone(),
+                    move_start.from,
+                    rect.clone(),
+                    move_start.animate_size,
+                    move_start.delay,
+                    stays_cloaked,
+                    stays_cloaked && is_focused,
+                  ),
+                );
               } else if window.has_pending_dpi_adjustment() {
                 // When there's a mismatch between the DPI of the monitor
                 // and the window, the window might be sized incorrectly
@@ -1417,16 +1402,51 @@ fn reposition_window(
   Ok(())
 }
 
-/// Maximum duration for animating a newly managed window from its OS
-/// spawn frame to its target tile.
+/// Maximum duration for popping in a newly managed window at its target
+/// tile.
 #[cfg(target_os = "windows")]
 const INITIAL_PLACEMENT_ANIMATION_MAX_MS: u32 = 140;
+
+/// Initial scale factor for the in-place pop-in animation of newly
+/// managed windows (centered on the target tile so they never travel
+/// from their OS spawn rect).
+#[cfg(target_os = "windows")]
+const INITIAL_PLACEMENT_POPIN_SCALE: f32 = 0.94;
 
 /// How long to guard a newly managed window at its target frame against
 /// startup self-repositioning.
 #[cfg(target_os = "windows")]
 const INITIAL_PLACEMENT_SETTLE_DURATION: Duration =
   Duration::from_millis(200);
+
+#[cfg(target_os = "windows")]
+fn initial_placement_popin_rect(target: &Rect) -> Rect {
+  let width = target.width();
+  let height = target.height();
+  if width < 4 || height < 4 {
+    return target.clone();
+  }
+
+  #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+  let inset_x =
+    ((width as f32) * (1.0 - INITIAL_PLACEMENT_POPIN_SCALE) * 0.5).round()
+      as i32;
+  #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+  let inset_y = ((height as f32)
+    * (1.0 - INITIAL_PLACEMENT_POPIN_SCALE)
+    * 0.5)
+    .round() as i32;
+
+  let inset_x = inset_x.max(1).min((width - 1) / 2);
+  let inset_y = inset_y.max(1).min((height - 1) / 2);
+
+  Rect::from_ltrb(
+    target.left + inset_x,
+    target.top + inset_y,
+    target.right - inset_x,
+    target.bottom - inset_y,
+  )
+}
 
 #[cfg(target_os = "windows")]
 fn should_send_frame_changed(
@@ -1571,9 +1591,7 @@ fn move_animation_start(
         return None;
       }
 
-      let current = window.native().frame_with_shadows().ok()?;
       return plan_initial_placement_animation(
-        &current,
         target,
         &animations_config.window_move,
       );
@@ -1658,27 +1676,25 @@ fn is_window_leaving_fullscreen(
     })
 }
 
-/// Decides whether and how to animate a newly managed window from its OS
-/// spawn frame `current` to its target tile `target`.
+/// Plans an in-place pop-in animation centered on `target` for a newly
+/// managed window so it never visibly glides from its OS spawn position.
 #[cfg(target_os = "windows")]
 fn plan_initial_placement_animation(
-  current: &Rect,
   target: &Rect,
   window_move: &MoveAnimationConfig,
 ) -> Option<MoveAnimationStart> {
-  if !window_move.enabled
-    || window_move.duration_ms == 0
-    || current == target
-  {
+  if !window_move.enabled || window_move.duration_ms == 0 {
     return None;
   }
 
-  let is_size_change = current.width() != target.width()
-    || current.height() != target.height();
+  let from = initial_placement_popin_rect(target);
+  if from == *target {
+    return None;
+  }
 
   Some(MoveAnimationStart {
-    from: current.clone(),
-    animate_size: is_size_change,
+    from,
+    animate_size: true,
     config: MoveAnimationConfig {
       duration_ms: window_move
         .duration_ms
@@ -3179,45 +3195,41 @@ mod tests {
   }
 
   #[test]
-  fn plans_fast_initial_placement_animation_when_spawned_off_tile() {
-    let os_rect = Rect::from_xy(100, 100, 516, 389);
+  fn plans_in_place_popin_animation_for_initial_placement() {
     let tile = Rect::from_xy(959, 54, 954, 1019);
 
-    let start = plan_initial_placement_animation(
-      &os_rect,
-      &tile,
-      &enabled_move_config(220),
-    )
-    .expect("off-tile initial placement should animate quickly");
+    let start =
+      plan_initial_placement_animation(&tile, &enabled_move_config(220))
+        .expect("initial placement should pop in at target tile");
 
-    assert_eq!(start.from, os_rect);
+    assert!(start.from.left > tile.left);
+    assert!(start.from.top > tile.top);
+    assert!(start.from.right < tile.right);
+    assert!(start.from.bottom < tile.bottom);
+    assert_eq!(start.from.left + start.from.right, tile.left + tile.right);
+    assert_eq!(start.from.top + start.from.bottom, tile.top + tile.bottom);
     assert!(start.animate_size);
     assert_eq!(start.config.duration_ms, 140);
     assert_eq!(start.config.easing, AnimationEasing::EaseOutCubic);
     assert_eq!(start.delay, Duration::ZERO);
 
-    let shorter = plan_initial_placement_animation(
-      &os_rect,
-      &tile,
-      &enabled_move_config(90),
-    )
-    .expect("shorter configured duration should be preserved");
+    let shorter =
+      plan_initial_placement_animation(&tile, &enabled_move_config(90))
+        .expect("shorter configured duration should be preserved");
     assert_eq!(shorter.config.duration_ms, 90);
 
+    let tiny = Rect::from_xy(10, 10, 3, 3);
     assert!(plan_initial_placement_animation(
-      &tile,
-      &tile,
+      &tiny,
       &enabled_move_config(220),
     )
     .is_none());
     assert!(plan_initial_placement_animation(
-      &os_rect,
       &tile,
       &enabled_move_config(0),
     )
     .is_none());
     assert!(plan_initial_placement_animation(
-      &os_rect,
       &tile,
       &MoveAnimationConfig::default(),
     )

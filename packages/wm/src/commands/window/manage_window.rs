@@ -260,9 +260,9 @@ fn create_window(
     .into(),
   };
 
-  // Flag newly managed windows so first sync glides them quickly from
-  // their OS frame to their target tile with a settle guard instead of
-  // snapping abruptly.
+  // Flag newly managed windows so first sync pops and fades them in at
+  // their target tile with a settle guard instead of gliding from their
+  // OS spawn position.
   window_container.set_has_pending_initial_placement(true);
 
   attach_container(

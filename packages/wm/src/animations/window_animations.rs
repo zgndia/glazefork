@@ -1271,7 +1271,11 @@ impl WindowAnimations {
         spec.from_visible.clone(),
         spec.thumb_opacity,
         initial_overlay_alpha,
-        spec.border_color.clone(),
+        if spec.fade_in {
+          None
+        } else {
+          spec.border_color.clone()
+        },
         spec.top_most,
         true,
       ) {
