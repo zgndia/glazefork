@@ -13,7 +13,7 @@
   <String Id="InstallMessageOptions" Value="Setup will install [WixBundleName] on your computer. Click Install to continue, Options to set installation options, or Cancel to exit." />
   <String Id="InstallVersion" Value="Version [WixBundleVersion]" />
   <String Id="CustomInstallGlazeWM" Value="Install GlazeWM" />
-  <String Id="CustomInstallGlazeWMHint" Value="&lt;a href=&quot;https://github.com/glzr-io/glazewm&quot;&gt;GlazeWM&lt;/a&gt; is a tiling window manager for Windows." />
+  <String Id="CustomInstallGlazeWMHint" Value="&lt;a href=&quot;https://github.com/zgndia/glazewm&quot;&gt;GlazeWM&lt;/a&gt; is a tiling window manager for Windows." />
   <String Id="CustomInstallZebar" Value="Install Zebar (optional status bar)" />
   <String Id="CustomInstallZebarHint1" Value="&lt;a href=&quot;https://github.com/zgndia/zebar&quot;&gt;Zebar&lt;/a&gt; adds a widget bar to the top of the screen." />
   <String Id="CustomInstallZebarHint2" Value="Adds a starter config for showing GlazeWM workspaces." />

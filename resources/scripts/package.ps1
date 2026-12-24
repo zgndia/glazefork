@@ -1,8 +1,11 @@
-# Usage: ./resources/scripts/package.ps1 -VersionNumber 1.0.0
+# Usage: ./resources/scripts/package.ps1 -VersionNumber 1.0.0 [-EnableUiAccess]
 param(
   [Parameter(Mandatory=$true)]
-  [string]$VersionNumber
+  [string]$VersionNumber,
+  [switch]$EnableUiAccess
 )
+
+$ErrorActionPreference = 'Stop'
 
 function ExitOnError() {
   if ($LASTEXITCODE -ne 0) {
@@ -31,7 +34,7 @@ function SignFiles() {
   )
 
   foreach ($secret in $secrets) {
-    if (!(Test-Path "env:$secret")) {
+    if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($secret))) {
       Write-Output "Skipping signing due to missing secret '$secret'."
       Return
     }
@@ -52,13 +55,18 @@ function SignFiles() {
 function DownloadZebarInstallers() {
   Write-Output "Downloading latest Zebar MSI's"
 
+  $headers = @{ "User-Agent" = "glazewm-packager" }
+  if (![string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+    $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN"
+  }
+
   $latestRelease = 'https://api.github.com/repos/zgndia/zebar/releases/latest'
-  $latestInstallers = Invoke-RestMethod $latestRelease | % assets | ? name -like "*.msi"
+  $latestInstallers = (Invoke-RestMethod -Uri $latestRelease -Headers $headers).assets | Where-Object { $_.name -like "*.msi" }
 
   $latestInstallers | ForEach-Object {
     $outFile = Join-Path "out" $_.name
 
-    # Rename the MSI files (e.g. `zebar-1.5.0-opt1-x64.msi` -> `zebar-x64.msi`).
+    # Rename the MSI files (e.g. `zebar-v3.3.2-x64.msi` -> `zebar-x64.msi`).
     if ($_.name -like "*-x64.msi") {
       $outFile = "out/zebar-x64.msi"
     }
@@ -66,7 +74,13 @@ function DownloadZebarInstallers() {
       $outFile = "out/zebar-arm64.msi"
     }
 
-    Invoke-WebRequest $_.browser_download_url -OutFile $outFile
+    Invoke-WebRequest -Uri $_.browser_download_url -Headers $headers -OutFile $outFile
+  }
+
+  foreach ($requiredMsi in @("out/zebar-x64.msi", "out/zebar-arm64.msi")) {
+    if (!(Test-Path $requiredMsi)) {
+      throw "Missing required Zebar installer '$requiredMsi' from zgndia/zebar latest release."
+    }
   }
 }
 
@@ -78,7 +92,8 @@ function BuildExes() {
   $env:VERSION_NUMBER = $VersionNumber
 
   foreach ($target in $rustTargets) {
-    $outDir = if ($target -eq "x86_64-pc-windows-msvc") { "out/x64" } else { "out/arm64" }
+    $arch = if ($target -eq "x86_64-pc-windows-msvc") { "x64" } else { "arm64" }
+    $outDir = "out/$arch"
     $sourceDir = "target/$target/release"
 
     $requiredExes = @("glazewm.exe", "glazewm-cli.exe", "glazewm-watcher.exe")
@@ -88,18 +103,27 @@ function BuildExes() {
     if (($sourcePaths | Where-Object { !(Test-Path $_) }).Count -gt 0) {
       Write-Output "Build artifact not found for target '$target'. Building now..."
 
-      cargo build --locked --release --target $target --features ui_access
+      $cargoArgs = @("build", "--locked", "--release", "--workspace", "--target", $target)
+      if ($EnableUiAccess) {
+        $cargoArgs += @("--features", "ui_access")
+      }
+      cargo @cargoArgs
       ExitOnError
 
       Write-Output "Build completed successfully for target '$target'."
     }
 
     Write-Output "Moving built executables from $sourceDir to $outDir"
-    New-Item -ItemType Directory -Force -Path $outDir
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
     Move-Item -Force -Path $sourcePaths -Destination $outDir
 
     $outPaths = $requiredExes | ForEach-Object { "$outDir/$_" }
     SignFiles $outPaths
+
+    $portableZip = "out/installer-portable-$arch.zip"
+    $archivePaths = @($outPaths) + @("LICENSE.md", "THIRD_PARTY_LICENSES.md")
+    Write-Output "Creating portable archive ($portableZip)"
+    Compress-Archive -Path $archivePaths -DestinationPath $portableZip -Force
   }
 }
 
@@ -113,6 +137,7 @@ function BuildInstallers() {
       -out "./out/installer-$arch.msi" "./resources/wix/standalone.wxs" "./resources/wix/standalone-ui.wxs" `
       -d VERSION_NUMBER="$VersionNumber" `
       -d EXE_DIR="out/$arch"
+    ExitOnError
   }
 
   SignFiles @("out/installer-x64.msi", "out/installer-arm64.msi")
@@ -121,14 +146,17 @@ function BuildInstallers() {
   wix build -arch "x64" -ext WixToolset.BootstrapperApplications.wixext `
     -out "./out/unsigned-installer-universal.exe" "./resources/wix/bundle.wxs" `
     -d VERSION_NUMBER="$VersionNumber"
+  ExitOnError
 
   Write-Output "Detaching & reattaching Burn engine for signing"
   wix burn detach "./out/unsigned-installer-universal.exe" -engine "./out/engine.exe"
+  ExitOnError
   SignFiles @("out/engine.exe")
 
   wix burn reattach "./out/unsigned-installer-universal.exe" `
     -engine "./out/engine.exe" `
     -o "./out/installer-universal.exe"
+  ExitOnError
 
   SignFiles @("out/installer-universal.exe")
 }
@@ -137,7 +165,7 @@ function Package() {
   Write-Output "Packaging with version number: $VersionNumber"
 
   Write-Output "Creating output directory"
-  New-Item -ItemType Directory -Force -Path "out"
+  New-Item -ItemType Directory -Force -Path "out" | Out-Null
 
   DownloadZebarInstallers
   BuildExes

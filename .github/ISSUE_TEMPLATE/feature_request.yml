@@ -1,0 +1,42 @@
+name: Feature request
+description: Propose a feature, upstream PR port, or improvement for zgndia/glazewm
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement for `zgndia/glazewm`!
+        For open-ended brainstorming or roadmap votes, check [GitHub Discussions](https://github.com/zgndia/glazewm/discussions).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What workflow or pain point does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the config, CLI/IPC, or UI behavior you envision.
+    validations:
+      required: true
+
+  - type: input
+    id: upstream
+    attributes:
+      label: Related upstream issue or PR (optional)
+      description: Link to a relevant `glzr-io/glazewm` issue or PR if one already exists.
+      placeholder: https://github.com/glzr-io/glazewm/pull/...
+
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you be interested in submitting a PR?
+      options:
+        - Yes, I can work on a PR
+        - Maybe, with some guidance
+        - No, just requesting

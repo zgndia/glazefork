@@ -5,7 +5,20 @@ on:
     inputs:
       version_number:
         type: string
-        description: Version number to use for the build (e.g. `1.0.0`).
+        required: true
+        description: Version number to use for the build (e.g. `3.10.2`).
+      windows_only:
+        type: boolean
+        default: true
+        description: Build and release Windows installers and portable archives only.
+      enable_ui_access:
+        type: boolean
+        default: false
+        description: (Windows only) Enable UIAccess in the application manifest (requires signing).
+      draft:
+        type: boolean
+        default: false
+        description: Publish the GitHub Release as a draft.
 
 permissions:
   contents: write
@@ -19,6 +32,8 @@ jobs:
     secrets: inherit
     with:
       version_number: ${{ inputs.version_number }}
+      windows_only: ${{ inputs.windows_only }}
+      enable_ui_access: ${{ inputs.enable_ui_access }}
 
   release:
     needs: package
@@ -32,27 +47,55 @@ jobs:
           pattern: package-*
           merge-multiple: true
 
-      - name: Rename installers
+      - name: Stage release assets and checksums
+        shell: bash
         env:
-          # Add a `v` prefix to the version number.
           VERSION: v${{ inputs.version_number }}
         run: |
-          mv installer-universal.exe "glazewm-$VERSION.exe"
-          mv installer-arm64.msi "standalone-glazewm-$VERSION-arm64.msi"
-          mv installer-x64.msi "standalone-glazewm-$VERSION-x64.msi"
-          mv installer-universal.dmg "glazewm-$VERSION.dmg"
+          mkdir -p release-assets
 
-      - name: Create draft release
+          copy_if_exists() {
+            local src="$1"
+            local dst="$2"
+            if [ -f "$src" ]; then
+              cp "$src" "release-assets/$dst"
+            fi
+          }
+
+          copy_if_exists "installer-universal.exe" "glazewm-$VERSION.exe"
+          copy_if_exists "installer-x64.msi" "standalone-glazewm-$VERSION-x64.msi"
+          copy_if_exists "installer-arm64.msi" "standalone-glazewm-$VERSION-arm64.msi"
+          copy_if_exists "installer-portable-x64.zip" "glazewm-$VERSION-portable-x64.zip"
+          copy_if_exists "installer-portable-arm64.zip" "glazewm-$VERSION-portable-arm64.zip"
+          copy_if_exists "installer-universal.dmg" "glazewm-$VERSION.dmg"
+
+          if [ -z "$(ls -A release-assets)" ]; then
+            echo "No release assets were found." >&2
+            exit 1
+          fi
+
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          ls -la release-assets
+
+      - name: Create GitHub release
+        shell: bash
         env:
-          # Add a `v` prefix to the version number.
           VERSION: v${{ inputs.version_number }}
+          DRAFT: ${{ inputs.draft }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$VERSION" \
-            --title "$VERSION" \
-            --generate-notes \
-            --draft \
-            "./glazewm-$VERSION.exe#$VERSION for Windows (standard)" \
-            "./standalone-glazewm-$VERSION-arm64.msi#$VERSION for Windows (standalone, arm64)" \
-            "./standalone-glazewm-$VERSION-x64.msi#$VERSION for Windows (standalone, x64)" \
-            "./glazewm-$VERSION.dmg#$VERSION for macOS"
+          ARGS=("$VERSION" "--title" "$VERSION" "--generate-notes")
+          if [ "$DRAFT" = "true" ]; then
+            ARGS+=("--draft")
+          fi
+
+          ASSETS=()
+          [ -f "release-assets/glazewm-$VERSION.exe" ] && ASSETS+=("release-assets/glazewm-$VERSION.exe#$VERSION for Windows (standard, optional Zebar)")
+          [ -f "release-assets/standalone-glazewm-$VERSION-x64.msi" ] && ASSETS+=("release-assets/standalone-glazewm-$VERSION-x64.msi#$VERSION for Windows (standalone MSI, x64)")
+          [ -f "release-assets/standalone-glazewm-$VERSION-arm64.msi" ] && ASSETS+=("release-assets/standalone-glazewm-$VERSION-arm64.msi#$VERSION for Windows (standalone MSI, arm64)")
+          [ -f "release-assets/glazewm-$VERSION-portable-x64.zip" ] && ASSETS+=("release-assets/glazewm-$VERSION-portable-x64.zip#$VERSION for Windows (portable ZIP, x64)")
+          [ -f "release-assets/glazewm-$VERSION-portable-arm64.zip" ] && ASSETS+=("release-assets/glazewm-$VERSION-portable-arm64.zip#$VERSION for Windows (portable ZIP, arm64)")
+          [ -f "release-assets/glazewm-$VERSION.dmg" ] && ASSETS+=("release-assets/glazewm-$VERSION.dmg#$VERSION for macOS")
+          ASSETS+=("release-assets/SHA256SUMS.txt#SHA-256 Checksums")
+
+          gh release create "${ARGS[@]}" "${ASSETS[@]}"

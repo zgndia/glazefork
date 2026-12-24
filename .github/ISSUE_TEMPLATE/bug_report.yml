@@ -1,0 +1,83 @@
+name: Bug report
+description: Report a bug in this community fork of GlazeWM
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in `zgndia/glazewm`!
+        For questions or config help, use [GitHub Discussions](https://github.com/zgndia/glazewm/discussions).
+
+  - type: input
+    id: version
+    attributes:
+      label: GlazeWM fork version
+      description: e.g. `v3.10.2` or commit SHA if built from source
+      placeholder: v3.10.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install method
+      options:
+        - Universal installer (.exe)
+        - Standalone MSI (.msi)
+        - Portable ZIP (.zip)
+        - Scoop (glzr/glazewm)
+        - Built from source
+    validations:
+      required: true
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows version
+      description: Run `winver` and paste the version/build (e.g. Windows 11 24H2 build 26100)
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps to reliably reproduce the issue.
+      placeholder: |
+        1. Open ...
+        2. Run command / press keybinding ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant config snippet
+      description: Relevant sections of `%USERPROFILE%\.glzr\glazewm\config.yaml` (redact anything private).
+      render: yaml
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant `errors.log` output
+      description: From `%USERPROFILE%\.glzr\glazewm\errors.log` (or output from `glazewm.exe start --verbose`).
+      render: text
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Fork confirmation
+      options:
+        - label: I confirmed this happens on the `zgndia/glazewm` fork (not upstream `glzr-io/glazewm`).
+          required: true

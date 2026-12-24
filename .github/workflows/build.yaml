@@ -7,29 +7,35 @@ on:
         type: boolean
         default: false
         description: (Windows only) Enable UIAccess in the application manifest.
+      windows_only:
+        type: boolean
+        default: false
+        description: Build Windows targets only.
       version_number:
         type: string
         default: 0.0.0
         description: Version number to use for the build.
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: bash
+        run: |
+          if [ "${{ inputs.windows_only }}" = "true" ]; then
+            echo 'matrix={"include":[{"platform":"windows-latest","target":"x86_64-pc-windows-msvc"},{"platform":"windows-latest","target":"aarch64-pc-windows-msvc"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"platform":"macos-latest","target":"x86_64-apple-darwin"},{"platform":"macos-latest","target":"aarch64-apple-darwin"},{"platform":"windows-latest","target":"x86_64-pc-windows-msvc"},{"platform":"windows-latest","target":"aarch64-pc-windows-msvc"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: prepare
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # MacOS (Intel)
-          - platform: macos-latest
-            target: x86_64-apple-darwin
-          # MacOS (Apple Silicon)
-          - platform: macos-latest
-            target: aarch64-apple-darwin
-          # 64-bit Windows (Intel & AMD)
-          - platform: windows-latest
-            target: x86_64-pc-windows-msvc
-          # 64-bit Windows (ARM)
-          - platform: windows-latest
-            target: aarch64-pc-windows-msvc
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     runs-on: ${{ matrix.platform }}
     steps:
