@@ -716,7 +716,7 @@ mod tests {
 
   #[test]
   fn dispatch_after_stop_fails() {
-    let (_event_loop, dispatcher) = EventLoop::new().unwrap();
+    let (event_loop, dispatcher) = EventLoop::new().unwrap();
 
     dispatcher
       .stop_event_loop()
@@ -729,6 +729,10 @@ mod tests {
     // Try dispatch synchronously - should fail.
     let sync_result: crate::Result<i32> = dispatcher.dispatch_sync(|| 69);
     assert!(matches!(sync_result, Err(crate::Error::EventLoopStopped)));
+
+    // Drain the posted WM_QUIT message and destroy the hidden window so
+    // later tests on this thread do not exit early.
+    event_loop.run().unwrap();
   }
 
   #[test]

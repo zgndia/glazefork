@@ -1,5 +1,5 @@
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::HashMap,
   sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -158,6 +158,7 @@ impl EventLoopSource {
 /// Platform-specific implementation of [`EventLoop`].
 pub(crate) struct EventLoop {
   source: EventLoopSource,
+  window_destroyed: Cell<bool>,
 }
 
 impl EventLoop {
@@ -177,7 +178,13 @@ impl EventLoop {
     let stopped = Arc::new(AtomicBool::new(false));
     let dispatcher = Dispatcher::new(Some(source.clone()), stopped);
 
-    Ok((Self { source }, dispatcher))
+    Ok((
+      Self {
+        source,
+        window_destroyed: Cell::new(false),
+      },
+      dispatcher,
+    ))
   }
 
   /// Implements [`EventLoop::run`].
@@ -198,15 +205,8 @@ impl EventLoop {
     }
 
     tracing::info!("Event loop thread exiting.");
+    self.window_destroyed.set(true);
     unsafe { DestroyWindow(HWND(self.source.message_window_handle)) }?;
-
-    Ok(())
-  }
-
-  /// Shuts down the event loop gracefully.
-  pub(crate) fn shutdown(&mut self) -> crate::Result<()> {
-    tracing::info!("Shutting down event loop.");
-    self.source.send_stop()?;
 
     Ok(())
   }
@@ -290,8 +290,13 @@ impl EventLoop {
 
 impl Drop for EventLoop {
   fn drop(&mut self) {
-    if let Err(err) = self.shutdown() {
-      tracing::warn!("Failed to shut down event loop: {err}");
+    if !self.window_destroyed.get() {
+      self.window_destroyed.set(true);
+      if let Err(err) =
+        unsafe { DestroyWindow(HWND(self.source.message_window_handle)) }
+      {
+        tracing::warn!("Failed to destroy message window: {err}");
+      }
     }
   }
 }
