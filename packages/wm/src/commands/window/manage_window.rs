@@ -32,8 +32,14 @@ pub fn manage_window(
   let Some(native_properties) =
     check_is_manageable(&native_window).unwrap_or(None)
   else {
+    // Only restore a pre-hidden window if it is actually visible; early
+    // events (e.g. `EVENT_SYSTEM_FOREGROUND` while `WS_VISIBLE` is unset
+    // or the window is still cloaked) must not strip the pre-hide before
+    // `EVENT_OBJECT_SHOW` arrives.
     #[cfg(target_os = "windows")]
-    wm_platform::restore_pre_hidden(native_window.id());
+    if native_window.is_visible().unwrap_or(false) {
+      wm_platform::restore_pre_hidden(native_window.id());
+    }
     return Ok(());
   };
 

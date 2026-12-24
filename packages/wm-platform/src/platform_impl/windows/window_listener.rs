@@ -1,6 +1,7 @@
 use std::{
   collections::HashMap,
-  sync::{Mutex, OnceLock, PoisonError},
+  sync::{mpsc as std_mpsc, Mutex, OnceLock, PoisonError},
+  thread::JoinHandle,
   time::{Duration, Instant},
 };
 
@@ -8,23 +9,28 @@ use tokio::sync::mpsc;
 use windows::{
   core::w,
   Win32::{
-    Foundation::{COLORREF, HWND},
+    Foundation::{COLORREF, HWND, LPARAM, WPARAM},
     Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+    System::Threading::{
+      GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+      THREAD_PRIORITY_HIGHEST,
+    },
     UI::{
       Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
       WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, GetAncestor, GetWindow,
-        GetWindowLongPtrW, IsWindow, KillTimer, RegisterShellHookWindow,
+        ChangeWindowMessageFilterEx, DispatchMessageW, GetAncestor,
+        GetMessageW, GetWindow, GetWindowLongPtrW, IsWindow, KillTimer,
+        PeekMessageW, PostThreadMessageW, RegisterShellHookWindow,
         RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer,
-        SetWindowLongPtrW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE,
-        EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+        SetWindowLongPtrW, TranslateMessage, EVENT_OBJECT_CLOAKED,
+        EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
         EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
-        GW_OWNER, LWA_ALPHA, MSGFLT_ALLOW, OBJID_WINDOW,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER,
+        GW_OWNER, LWA_ALPHA, MSG, MSGFLT_ALLOW, OBJID_WINDOW, PM_NOREMOVE,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_TIMER,
         WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_THICKFRAME,
       },
@@ -232,10 +238,114 @@ thread_local! {
 #[derive(Clone, Debug)]
 pub struct WindowEventNotificationInner;
 
+#[derive(Debug)]
+struct PreHideThread {
+  os_thread_id: u32,
+  join_handle: Option<JoinHandle<()>>,
+}
+
+impl PreHideThread {
+  fn start() -> crate::Result<Self> {
+    let (ready_tx, ready_rx) =
+      std_mpsc::sync_channel::<crate::Result<u32>>(1);
+
+    let join_handle = std::thread::Builder::new()
+      .name("glazefork-pre-hide".to_string())
+      .spawn(move || {
+        unsafe {
+          let _ =
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+          // Ensure this thread has a message queue before signaling ready
+          // so `PostThreadMessageW(WM_QUIT)` cannot race startup.
+          let mut msg = MSG::default();
+          let _ = PeekMessageW(&raw mut msg, None, 0, 0, PM_NOREMOVE);
+
+          let hook_handle = SetWinEventHook(
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_CREATE,
+            None,
+            Some(Self::pre_hide_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+          );
+
+          if hook_handle.is_invalid() {
+            let _ = ready_tx.send(Err(crate::Error::Platform(
+              "Failed to set pre-hide window event hook.".to_string(),
+            )));
+            return;
+          }
+
+          let _ = ready_tx.send(Ok(GetCurrentThreadId()));
+
+          while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
+            TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+          }
+
+          let _ = UnhookWinEvent(hook_handle);
+        }
+      })
+      .map_err(|err| {
+        crate::Error::Platform(format!(
+          "Failed to spawn pre-hide hook thread: {err}"
+        ))
+      })?;
+
+    let os_thread_id = ready_rx.recv().map_err(|_| {
+      crate::Error::Platform(
+        "Pre-hide hook thread exited before initialization.".to_string(),
+      )
+    })??;
+
+    Ok(Self {
+      os_thread_id,
+      join_handle: Some(join_handle),
+    })
+  }
+
+  fn stop(&mut self) {
+    if let Some(join_handle) = self.join_handle.take() {
+      unsafe {
+        let _ = PostThreadMessageW(
+          self.os_thread_id,
+          WM_QUIT,
+          WPARAM(0),
+          LPARAM(0),
+        );
+      }
+      let _ = join_handle.join();
+    }
+  }
+
+  extern "system" fn pre_hide_event_proc(
+    _hook: HWINEVENTHOOK,
+    event_type: u32,
+    handle: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+  ) {
+    if event_type == EVENT_OBJECT_CREATE
+      && id_object == OBJID_WINDOW.0
+      && id_child == 0
+      && handle != HWND(0)
+    {
+      unsafe {
+        pre_hide_window(handle);
+      }
+    }
+  }
+}
+
 /// Platform-specific implementation of [`WindowListener`].
 #[derive(Debug)]
 pub(crate) struct WindowListener {
   hook_handles: Vec<HWINEVENTHOOK>,
+  pre_hide_thread: Option<PreHideThread>,
   shell_hook_callback_id: Option<usize>,
   pre_hide_timer_callback_id: Option<usize>,
   dispatcher: Dispatcher,
@@ -258,6 +368,15 @@ impl WindowListener {
       Self::hook_win_events()
     })??;
 
+    // Run `EVENT_OBJECT_CREATE` pre-hiding on a dedicated high-priority
+    // hook thread so it never waits behind WM event traffic or stalls the
+    // main dispatcher during synchronous style updates.
+    let pre_hide_thread = PreHideThread::start()
+      .inspect_err(|err| {
+        tracing::warn!("Failed to start pre-hide hook thread: {err}");
+      })
+      .ok();
+
     let shell_hook_callback_id =
       Self::hook_shell_events(shell_event_tx, dispatcher)
         .inspect_err(|err| {
@@ -277,6 +396,7 @@ impl WindowListener {
 
     Ok(Self {
       hook_handles,
+      pre_hide_thread,
       shell_hook_callback_id,
       pre_hide_timer_callback_id,
       dispatcher: dispatcher.clone(),
@@ -285,6 +405,10 @@ impl WindowListener {
 
   /// Implements [`WindowListener::terminate`].
   pub(crate) fn terminate(&mut self) {
+    if let Some(mut pre_hide_thread) = self.pre_hide_thread.take() {
+      pre_hide_thread.stop();
+    }
+
     let handles = std::mem::take(&mut self.hook_handles);
     let _ = self.dispatcher.dispatch_sync(move || {
       for handle in handles {
@@ -387,7 +511,7 @@ impl WindowListener {
   /// than a single hook covering all events.
   fn hook_win_events() -> crate::Result<Vec<HWINEVENTHOOK>> {
     let event_ranges = [
-      (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+      (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
       (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
       (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
       (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
@@ -445,13 +569,6 @@ impl WindowListener {
     }
 
     restore_expired_pre_hidden();
-
-    if event_type == EVENT_OBJECT_CREATE {
-      unsafe {
-        pre_hide_window(handle);
-      }
-      return;
-    }
 
     let Some(event_tx) = EVENT_TX.with(|lock| lock.get().cloned()) else {
       return;
