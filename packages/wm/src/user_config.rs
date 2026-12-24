@@ -15,20 +15,190 @@ use crate::{
 const SAMPLE_CONFIG: &str =
   include_str!("../../../resources/assets/sample-config.yaml");
 
-/// Lines of the sample config that only apply when ZeFork/Zebar is
-/// installed, paired with their replacements for when it isn't. The top
-/// gap leaves room for the status bar.
-const ZEFORK_SAMPLE_LINES: [(&str, &str); 3] = [
-  (
-    "  startup_commands: ['shell-exec zefork']",
-    "  startup_commands: []",
-  ),
-  (
-    "  shutdown_commands: ['shell-exec taskkill /IM zefork.exe /F']",
-    "  shutdown_commands: []",
-  ),
-  ("    top: '60px'", "    top: '20px'"),
+/// Companion status bar options, checked in launch priority order:
+/// ZeFork -> Zebar -> none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompanionBar {
+  ZeFork,
+  Zebar,
+}
+
+impl CompanionBar {
+  #[must_use]
+  pub const fn command_name(self) -> &'static str {
+    match self {
+      Self::ZeFork => "zefork",
+      Self::Zebar => "zebar",
+    }
+  }
+
+  #[must_use]
+  pub const fn exe_name(self) -> &'static str {
+    match self {
+      Self::ZeFork => "zefork.exe",
+      Self::Zebar => "zebar.exe",
+    }
+  }
+}
+
+/// Detected companion bar and the command string to launch it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedCompanionBar {
+  pub kind: CompanionBar,
+  pub launch_command: String,
+}
+
+const ZEFORK_STARTUP_LINE: &str =
+  "  startup_commands: ['shell-exec zefork']";
+const ZEFORK_SHUTDOWN_LINE: &str =
+  "  shutdown_commands: ['shell-exec taskkill /IM zefork.exe /F']";
+const ZEFORK_TOP_GAP_LINE: &str = "    top: '60px'";
+
+/// Lines of the sample config replaced when neither ZeFork nor Zebar is
+/// installed. The top gap leaves room for the status bar.
+const NO_BAR_SAMPLE_LINES: [(&str, &str); 3] = [
+  (ZEFORK_STARTUP_LINE, "  startup_commands: []"),
+  (ZEFORK_SHUTDOWN_LINE, "  shutdown_commands: []"),
+  (ZEFORK_TOP_GAP_LINE, "    top: '20px'"),
 ];
+
+/// Lines of the sample config replaced when only legacy Zebar is
+/// installed.
+const ZEBAR_SAMPLE_LINES: [(&str, &str); 2] = [
+  (
+    ZEFORK_STARTUP_LINE,
+    "  startup_commands: ['shell-exec zebar']",
+  ),
+  (
+    ZEFORK_SHUTDOWN_LINE,
+    "  shutdown_commands: ['shell-exec taskkill /IM zebar.exe /F']",
+  ),
+];
+
+/// Detects the preferred available companion bar in strict order:
+/// 1. ZeFork (`PATH` or default install path)
+/// 2. Zebar (`PATH` or default install path)
+/// 3. None
+#[must_use]
+pub fn detect_companion_bar() -> Option<DetectedCompanionBar> {
+  let path_dirs: Vec<PathBuf> = env::var_os("PATH")
+    .map_or_default(|paths| env::split_paths(&paths).collect());
+
+  let (zefork_defaults, zebar_defaults) = if cfg!(target_os = "windows") {
+    env::var_os("ProgramFiles").map_or_else(
+      || (Vec::new(), Vec::new()),
+      |pf| {
+        let pf = PathBuf::from(pf);
+        (
+          vec![pf.join("ZeFork").join("zefork.exe")],
+          vec![pf.join("glzr.io").join("Zebar").join("zebar.exe")],
+        )
+      },
+    )
+  } else {
+    (
+      vec![PathBuf::from("/Applications/ZeFork.app")],
+      vec![PathBuf::from("/Applications/Zebar.app")],
+    )
+  };
+
+  detect_companion_bar_from(&path_dirs, &zefork_defaults, &zebar_defaults)
+}
+
+fn detect_companion_bar_from(
+  path_dirs: &[PathBuf],
+  zefork_defaults: &[PathBuf],
+  zebar_defaults: &[PathBuf],
+) -> Option<DetectedCompanionBar> {
+  for (kind, defaults) in [
+    (CompanionBar::ZeFork, zefork_defaults),
+    (CompanionBar::Zebar, zebar_defaults),
+  ] {
+    let exe_name = if cfg!(target_os = "windows") {
+      kind.exe_name()
+    } else {
+      kind.command_name()
+    };
+
+    if path_dirs.iter().any(|dir| dir.join(exe_name).is_file()) {
+      return Some(DetectedCompanionBar {
+        kind,
+        launch_command: kind.command_name().to_string(),
+      });
+    }
+
+    if let Some(default_path) = defaults.iter().find(|path| path.exists())
+    {
+      let launch_command = if cfg!(target_os = "windows") {
+        default_path.display().to_string()
+      } else {
+        kind.command_name().to_string()
+      };
+      return Some(DetectedCompanionBar {
+        kind,
+        launch_command,
+      });
+    }
+  }
+
+  None
+}
+
+fn is_companion_bar_launch(command: &[String]) -> bool {
+  command.len() == 1
+    && matches!(
+      command[0].to_ascii_lowercase().as_str(),
+      "zefork" | "zefork.exe" | "zebar" | "zebar.exe"
+    )
+}
+
+fn is_companion_bar_taskkill(command: &[String]) -> bool {
+  command.len() == 4
+    && command[0].eq_ignore_ascii_case("taskkill")
+    && command[1].eq_ignore_ascii_case("/im")
+    && (command[2].eq_ignore_ascii_case("zefork.exe")
+      || command[2].eq_ignore_ascii_case("zebar.exe"))
+    && command[3].eq_ignore_ascii_case("/f")
+}
+
+/// Rewrites bare companion-bar launch and `taskkill` commands to match
+/// the preferred available bar (`ZeFork` -> `Zebar` -> dropped when none
+/// is installed). Leaves all other commands untouched.
+#[must_use]
+pub fn resolve_companion_bar_commands(
+  commands: &[InvokeCommand],
+  detected: Option<&DetectedCompanionBar>,
+) -> Vec<InvokeCommand> {
+  commands
+    .iter()
+    .filter_map(|cmd| match cmd {
+      InvokeCommand::ShellExec {
+        hide_window,
+        command,
+      } if is_companion_bar_launch(command) => {
+        detected.map(|bar| InvokeCommand::ShellExec {
+          hide_window: *hide_window,
+          command: vec![bar.launch_command.clone()],
+        })
+      }
+      InvokeCommand::ShellExec {
+        hide_window,
+        command,
+      } if is_companion_bar_taskkill(command) => {
+        detected.map(|bar| InvokeCommand::ShellExec {
+          hide_window: *hide_window,
+          command: vec![
+            "taskkill".to_string(),
+            "/IM".to_string(),
+            bar.kind.exe_name().to_string(),
+            "/F".to_string(),
+          ],
+        })
+      }
+      _ => Some(cmd.clone()),
+    })
+    .collect()
+}
 
 #[derive(Debug)]
 pub struct UserConfig {
@@ -119,7 +289,8 @@ impl UserConfig {
       format!("Unable to create directory {}.", config_path.display())
     })?;
 
-    let sample_config = Self::sample_config(Self::is_zefork_installed());
+    let sample_config =
+      Self::sample_config(detect_companion_bar().map(|bar| bar.kind));
 
     fs::write(config_path, sample_config).with_context(|| {
       format!("Unable to write to {}.", config_path.display())
@@ -128,54 +299,27 @@ impl UserConfig {
     Ok(())
   }
 
-  /// Gets the sample config, with ZeFork's startup commands and top gap
-  /// only if ZeFork is installed.
+  /// Gets the sample config tailored to the highest-priority available
+  /// companion bar (`ZeFork` -> `Zebar` -> none).
   ///
-  /// ZeFork is an opt-in install, so it shouldn't be launched (or have
-  /// space reserved for it) unless the user chose it.
-  fn sample_config(is_zefork_installed: bool) -> String {
-    if is_zefork_installed {
-      return SAMPLE_CONFIG.to_string();
+  /// Companion bars are opt-in installs, so none should be launched (or
+  /// have space reserved for it) unless available.
+  fn sample_config(companion_bar: Option<CompanionBar>) -> String {
+    match companion_bar {
+      Some(CompanionBar::ZeFork) => SAMPLE_CONFIG.to_string(),
+      Some(CompanionBar::Zebar) => ZEBAR_SAMPLE_LINES.iter().fold(
+        SAMPLE_CONFIG.to_string(),
+        |config, (bar_line, replacement)| {
+          config.replacen(bar_line, replacement, 1)
+        },
+      ),
+      None => NO_BAR_SAMPLE_LINES.iter().fold(
+        SAMPLE_CONFIG.to_string(),
+        |config, (bar_line, replacement)| {
+          config.replacen(bar_line, replacement, 1)
+        },
+      ),
     }
-
-    ZEFORK_SAMPLE_LINES.iter().fold(
-      SAMPLE_CONFIG.to_string(),
-      |config, (bar_line, replacement)| {
-        config.replacen(bar_line, replacement, 1)
-      },
-    )
-  }
-
-  /// Whether ZeFork (or legacy Zebar) is installed, either on `PATH` or
-  /// in its default install location.
-  fn is_zefork_installed() -> bool {
-    let exe_names: &[&str] = if cfg!(target_os = "windows") {
-      &["zefork.exe", "zebar.exe"]
-    } else {
-      &["zefork", "zebar"]
-    };
-
-    let is_on_path = env::var_os("PATH").is_some_and(|paths| {
-      env::split_paths(&paths)
-        .any(|dir| exe_names.iter().any(|exe| dir.join(exe).is_file()))
-    });
-
-    let default_paths: Vec<PathBuf> = if cfg!(target_os = "windows") {
-      env::var_os("ProgramFiles").map_or_else(Vec::new, |pf| {
-        let pf = PathBuf::from(pf);
-        vec![
-          pf.join("ZeFork").join("zefork.exe"),
-          pf.join("glzr.io").join("Zebar").join("zebar.exe"),
-        ]
-      })
-    } else {
-      vec![
-        PathBuf::from("/Applications/ZeFork.app"),
-        PathBuf::from("/Applications/Zebar.app"),
-      ]
-    };
-
-    is_on_path || default_paths.iter().any(|path| path.exists())
   }
 
   pub fn reload(&mut self) -> anyhow::Result<()> {
@@ -524,29 +668,205 @@ impl UserConfig {
 
 #[cfg(test)]
 mod tests {
-  use wm_common::ParsedConfig;
+  use std::fs;
 
-  use super::{UserConfig, SAMPLE_CONFIG, ZEFORK_SAMPLE_LINES};
+  use wm_common::{InvokeCommand, ParsedConfig};
+
+  use super::{
+    detect_companion_bar_from, resolve_companion_bar_commands,
+    CompanionBar, DetectedCompanionBar, UserConfig, NO_BAR_SAMPLE_LINES,
+    SAMPLE_CONFIG, ZEBAR_SAMPLE_LINES,
+  };
 
   #[test]
   fn sample_config_has_each_zefork_line_once() {
-    for (bar_line, _) in ZEFORK_SAMPLE_LINES {
+    for (bar_line, _) in NO_BAR_SAMPLE_LINES {
+      assert_eq!(SAMPLE_CONFIG.matches(bar_line).count(), 1, "{bar_line}");
+    }
+    for (bar_line, _) in ZEBAR_SAMPLE_LINES {
       assert_eq!(SAMPLE_CONFIG.matches(bar_line).count(), 1, "{bar_line}");
     }
   }
 
   #[test]
-  fn sample_config_without_zefork_is_valid() {
-    let config = UserConfig::sample_config(false);
+  fn sample_config_without_companion_bar_is_valid() {
+    let config = UserConfig::sample_config(None);
 
     assert!(config.contains("startup_commands: []"));
+    assert!(config.contains("shutdown_commands: []"));
     assert!(!config.contains("top: '60px'"));
     assert!(serde_yaml::from_str::<ParsedConfig>(&config).is_ok());
   }
 
   #[test]
   fn sample_config_with_zefork_is_unchanged() {
-    assert_eq!(UserConfig::sample_config(true), SAMPLE_CONFIG);
+    assert_eq!(
+      UserConfig::sample_config(Some(CompanionBar::ZeFork)),
+      SAMPLE_CONFIG
+    );
+  }
+
+  #[test]
+  fn sample_config_with_zebar_uses_zebar_and_keeps_top_gap() {
+    let config = UserConfig::sample_config(Some(CompanionBar::Zebar));
+
+    assert!(config.contains("startup_commands: ['shell-exec zebar']"));
+    assert!(config.contains(
+      "shutdown_commands: ['shell-exec taskkill /IM zebar.exe /F']"
+    ));
+    assert!(config.contains("top: '60px'"));
+    assert!(serde_yaml::from_str::<ParsedConfig>(&config).is_ok());
+  }
+
+  #[test]
+  fn detect_companion_bar_prioritizes_zefork_over_zebar_even_off_path() {
+    let root = std::env::temp_dir()
+      .join(format!("glazefork-bar-detect-{}", uuid::Uuid::new_v4()));
+    let path_dir = root.join("path");
+    let zefork_dir = root.join("ZeFork");
+    let zebar_dir = root.join("Zebar");
+    fs::create_dir_all(&path_dir).unwrap();
+    fs::create_dir_all(&zefork_dir).unwrap();
+    fs::create_dir_all(&zebar_dir).unwrap();
+
+    let exe_zefork = if cfg!(target_os = "windows") {
+      "zefork.exe"
+    } else {
+      "zefork"
+    };
+    let exe_zebar = if cfg!(target_os = "windows") {
+      "zebar.exe"
+    } else {
+      "zebar"
+    };
+
+    let default_zefork = zefork_dir.join(exe_zefork);
+    let default_zebar = zebar_dir.join(exe_zebar);
+    let path_zebar = path_dir.join(exe_zebar);
+
+    // Neither installed -> None.
+    assert_eq!(
+      detect_companion_bar_from(
+        std::slice::from_ref(&path_dir),
+        std::slice::from_ref(&default_zefork),
+        std::slice::from_ref(&default_zebar),
+      ),
+      None
+    );
+
+    // Only Zebar installed (on PATH) -> Zebar.
+    fs::write(&path_zebar, b"").unwrap();
+    assert_eq!(
+      detect_companion_bar_from(
+        std::slice::from_ref(&path_dir),
+        std::slice::from_ref(&default_zefork),
+        std::slice::from_ref(&default_zebar),
+      ),
+      Some(DetectedCompanionBar {
+        kind: CompanionBar::Zebar,
+        launch_command: "zebar".to_string(),
+      })
+    );
+
+    // ZeFork installed only in default dir while Zebar is on PATH ->
+    // ZeFork wins.
+    fs::write(&default_zefork, b"").unwrap();
+    let expected_launch = if cfg!(target_os = "windows") {
+      default_zefork.display().to_string()
+    } else {
+      "zefork".to_string()
+    };
+    assert_eq!(
+      detect_companion_bar_from(
+        std::slice::from_ref(&path_dir),
+        std::slice::from_ref(&default_zefork),
+        std::slice::from_ref(&default_zebar),
+      ),
+      Some(DetectedCompanionBar {
+        kind: CompanionBar::ZeFork,
+        launch_command: expected_launch,
+      })
+    );
+
+    let _ = fs::remove_dir_all(root);
+  }
+
+  #[test]
+  fn resolve_companion_bar_commands_follows_priority_order() {
+    let launch_zefork = InvokeCommand::ShellExec {
+      hide_window: false,
+      command: vec!["zefork".to_string()],
+    };
+    let launch_zebar = InvokeCommand::ShellExec {
+      hide_window: false,
+      command: vec!["zebar".to_string()],
+    };
+    let kill_zefork = InvokeCommand::ShellExec {
+      hide_window: false,
+      command: vec![
+        "taskkill".to_string(),
+        "/IM".to_string(),
+        "zefork.exe".to_string(),
+        "/F".to_string(),
+      ],
+    };
+    let kill_zebar = InvokeCommand::ShellExec {
+      hide_window: false,
+      command: vec![
+        "taskkill".to_string(),
+        "/IM".to_string(),
+        "zebar.exe".to_string(),
+        "/F".to_string(),
+      ],
+    };
+    let custom = InvokeCommand::ShellExec {
+      hide_window: true,
+      command: vec!["pythonw.exe".to_string(), "script.py".to_string()],
+    };
+
+    let zefork = DetectedCompanionBar {
+      kind: CompanionBar::ZeFork,
+      launch_command: "zefork".to_string(),
+    };
+    let zebar = DetectedCompanionBar {
+      kind: CompanionBar::Zebar,
+      launch_command: r"C:\Program Files\glzr.io\Zebar\zebar.exe"
+        .to_string(),
+    };
+
+    // ZeFork preferred even when config references Zebar.
+    assert_eq!(
+      resolve_companion_bar_commands(
+        &[launch_zebar.clone(), kill_zebar.clone(), custom.clone()],
+        Some(&zefork),
+      ),
+      vec![launch_zefork.clone(), kill_zefork.clone(), custom.clone()]
+    );
+
+    // Falls back to Zebar when ZeFork is unavailable.
+    assert_eq!(
+      resolve_companion_bar_commands(
+        &[launch_zefork.clone(), kill_zefork.clone(), custom.clone()],
+        Some(&zebar),
+      ),
+      vec![
+        InvokeCommand::ShellExec {
+          hide_window: false,
+          command: vec![zebar.launch_command.clone()],
+        },
+        kill_zebar.clone(),
+        custom.clone(),
+      ]
+    );
+
+    // Drops bar launch/kill cleanly when neither is installed.
+    assert_eq!(
+      resolve_companion_bar_commands(
+        &[launch_zefork, kill_zebar, custom.clone()],
+        None,
+      ),
+      vec![custom]
+    );
   }
 
   #[test]

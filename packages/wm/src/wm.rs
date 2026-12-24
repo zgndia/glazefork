@@ -837,12 +837,16 @@ impl WindowManager {
     // get executed.
     self.state.is_paused = false;
 
-    // Run user's shutdown commands.
-    if let Err(err) = self.process_commands(
-      &config.value.general.shutdown_commands.clone(),
-      None,
-      config,
-    ) {
+    // Run user's shutdown commands, resolving companion bar commands in
+    // priority order: ZeFork -> Zebar -> none.
+    let shutdown_commands =
+      crate::user_config::resolve_companion_bar_commands(
+        &config.value.general.shutdown_commands,
+        crate::user_config::detect_companion_bar().as_ref(),
+      );
+    if let Err(err) =
+      self.process_commands(&shutdown_commands, None, config)
+    {
       tracing::warn!("Failed to run shutdown commands: {:?}", err);
     }
 

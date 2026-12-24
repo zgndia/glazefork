@@ -1,8 +1,8 @@
 general:
   # Commands to run when the WM has started. This is useful for running a
   # script or launching another application.
-  # Example: `['shell-exec zefork']` launches ZeFork. It's only added here on
-  # first launch if ZeFork (or legacy Zebar) is installed.
+  # Example: `['shell-exec zefork']` launches ZeFork (or legacy Zebar if
+  # ZeFork is unavailable). Omitted on first launch if neither is installed.
   startup_commands: ['shell-exec zefork']
 
   # Commands to run just before the WM is shutdown.

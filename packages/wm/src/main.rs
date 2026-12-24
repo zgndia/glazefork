@@ -203,12 +203,16 @@ async fn start_wm(
     dispatcher,
   )?;
 
-  // Run user's startup commands.
-  if let Err(err) = wm.process_commands(
-    &config.value.general.startup_commands.clone(),
-    None,
-    &mut config,
-  ) {
+  // Run user's startup commands, resolving companion bar commands in
+  // priority order: ZeFork -> Zebar -> none.
+  let startup_commands =
+    crate::user_config::resolve_companion_bar_commands(
+      &config.value.general.startup_commands,
+      crate::user_config::detect_companion_bar().as_ref(),
+    );
+  if let Err(err) =
+    wm.process_commands(&startup_commands, None, &mut config)
+  {
     tracing::error!("{:?}", err);
     dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
   }
