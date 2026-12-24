@@ -1,8 +1,7 @@
 use anyhow::Context;
 use tracing::info;
 use wm_common::{
-  try_warn, TilingDirection, TilingLayout, WindowRuleEvent, WindowState,
-  WmEvent,
+  TilingDirection, TilingLayout, WindowRuleEvent, WindowState, WmEvent,
 };
 use wm_platform::{NativeWindow, Rect, RectDelta};
 
@@ -33,18 +32,31 @@ pub fn manage_window(
   let Some(native_properties) =
     check_is_manageable(&native_window).unwrap_or(None)
   else {
+    #[cfg(target_os = "windows")]
+    wm_platform::restore_pre_hidden(native_window.id());
     return Ok(());
   };
 
+  #[cfg(target_os = "windows")]
+  let native_window_id = native_window.id();
+
   // Create the window instance. This may fail if the window handle has
   // already been destroyed.
-  let window = try_warn!(create_window(
+  let window = match create_window(
     native_window,
     native_properties,
     target_parent,
     state,
-    config
-  ));
+    config,
+  ) {
+    Ok(window) => window,
+    Err(err) => {
+      #[cfg(target_os = "windows")]
+      wm_platform::restore_pre_hidden(native_window_id);
+      tracing::warn!("{err:?}");
+      return Ok(());
+    }
+  };
 
   // Set the newly added window as focus descendant. This means the window
   // rules will be run as if the window is focused.
@@ -86,9 +98,23 @@ pub fn manage_window(
         window.into()
       },
     );
+  } else {
+    #[cfg(target_os = "windows")]
+    wm_platform::restore_pre_hidden(native_window_id);
   }
 
   Ok(())
+}
+
+/// Returns `true` for ZeFork/Zebar widget bar windows (even if their
+/// title is still empty on first show or the user's legacy config only
+/// ignores `zebar`), while still letting Settings UI windows through to
+/// user window rules.
+fn is_companion_bar_window(process_name: &str, title: &str) -> bool {
+  (process_name.eq_ignore_ascii_case("zefork")
+    || process_name.eq_ignore_ascii_case("zebar"))
+    && !title.eq_ignore_ascii_case("ZeFork Settings")
+    && !title.eq_ignore_ascii_case("Zebar Settings")
 }
 
 /// Checks if a window is manageable and retrieves its native properties.
@@ -116,6 +142,13 @@ fn check_is_manageable(
 
   // Ensure window has a valid process name, title, etc.
   let native_properties = NativeWindowProperties::try_from(native_window)?;
+
+  if is_companion_bar_window(
+    &native_properties.process_name,
+    &native_properties.title,
+  ) {
+    return Ok(None);
+  }
 
   #[cfg(target_os = "windows")]
   {
@@ -581,5 +614,21 @@ mod tests {
     }
     assert_eq!(acc_ws.children().len(), 3);
     assert!(acc_ws.children().iter().all(|c| !c.is_split()));
+  }
+
+  #[test]
+  fn companion_bar_window_detection_ignores_bars_only() {
+    assert!(super::is_companion_bar_window(
+      "zefork",
+      "ZeFork - glzr-io.starter / with-glazewm"
+    ));
+    assert!(super::is_companion_bar_window("ZeFork", ""));
+    assert!(super::is_companion_bar_window("zebar", ""));
+    assert!(!super::is_companion_bar_window("zefork", "ZeFork Settings"));
+    assert!(!super::is_companion_bar_window("zebar", "Zebar Settings"));
+    assert!(!super::is_companion_bar_window(
+      "WindowsTerminal",
+      "PowerShell"
+    ));
   }
 }

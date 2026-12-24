@@ -23,3 +23,6 @@ pub(crate) use mouse_listener::*;
 pub(crate) use native_window::*;
 pub(crate) use single_instance::*;
 pub(crate) use window_listener::*;
+pub use window_listener::{
+  restore_pre_hidden, restore_pre_hidden_opacity, take_pre_hidden,
+};

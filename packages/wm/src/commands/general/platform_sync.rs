@@ -1144,6 +1144,8 @@ fn reposition_window(
             let is_initial_placement =
               window.has_pending_initial_placement();
             window.set_has_pending_initial_placement(false);
+            let was_pre_hidden =
+              wm_platform::take_pre_hidden(window.native().id());
             let move_hint = if suppress_animations {
               MoveHint::Instant
             } else if is_initial_placement {
@@ -1184,9 +1186,12 @@ fn reposition_window(
                 has_acrylic_backdrop,
               ) {
                 let native_clone = window.native().clone();
-                if let Some(restore_opacity) =
+                let restore_opacity = if was_pre_hidden {
+                  Some(None)
+                } else {
                   native_clone.layered_alpha_state()
-                {
+                };
+                if let Some(restore_opacity) = restore_opacity {
                   let shadow_borders =
                     window.native_properties().shadow_borders;
                   let from_visible =
@@ -1308,6 +1313,12 @@ fn reposition_window(
                 move_start.as_ref().map_or(&rect, |start| &start.from),
                 initial_swp_flags,
               )?;
+
+              if was_pre_hidden {
+                wm_platform::restore_pre_hidden_opacity(
+                  window.native().id(),
+                );
+              }
 
               let has_move_animation = move_start.is_some();
               if let Some(move_start) = move_start {

@@ -1,22 +1,32 @@
-use std::sync::OnceLock;
+use std::{
+  collections::HashMap,
+  sync::{Mutex, OnceLock, PoisonError},
+  time::{Duration, Instant},
+};
 
 use tokio::sync::mpsc;
 use windows::{
   core::w,
   Win32::{
-    Foundation::HWND,
+    Foundation::{COLORREF, HWND},
+    Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
     UI::{
       Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
       WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, RegisterShellHookWindow,
-        RegisterWindowMessageW, EVENT_OBJECT_CLOAKED,
+        ChangeWindowMessageFilterEx, GetAncestor, GetWindow,
+        GetWindowLongPtrW, IsWindow, KillTimer, RegisterShellHookWindow,
+        RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer,
+        SetWindowLongPtrW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE,
         EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-        EVENT_SYSTEM_MOVESIZESTART, MSGFLT_ALLOW, OBJID_WINDOW,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+        GW_OWNER, LWA_ALPHA, MSGFLT_ALLOW, OBJID_WINDOW,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER,
+        WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_THICKFRAME,
       },
     },
   },
@@ -27,6 +37,191 @@ use crate::{Dispatcher, DispatcherExtWindows, WindowEvent, WindowId};
 
 /// Shell hook code for a window's taskbar button flashing.
 const HSHELL_FLASH: u32 = 0x8006;
+
+/// Timer ID on the hidden message window for sweeping expired pre-hidden
+/// windows so no window can ever remain hidden if it is never managed.
+const PRE_HIDE_TIMER_ID: usize = 0x5048_4944;
+
+/// Interval for the pre-hide failsafe sweep timer.
+const PRE_HIDE_TIMER_INTERVAL_MS: u32 = 250;
+
+/// Maximum time a newly created window may remain pre-hidden before being
+/// unconditionally restored to opaque.
+const PRE_HIDE_FAILSAFE_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Tracks top-level windows temporarily made transparent (`alpha = 0`) on
+/// `EVENT_OBJECT_CREATE` so they never paint a center-screen flash before
+/// GlazeFork positions them.
+#[derive(Debug, Default)]
+struct PreHiddenRegistry {
+  entries: HashMap<WindowId, Instant>,
+}
+
+impl PreHiddenRegistry {
+  fn insert(&mut self, window_id: WindowId, now: Instant) {
+    self.entries.insert(window_id, now);
+  }
+
+  fn take(&mut self, window_id: WindowId) -> bool {
+    self.entries.remove(&window_id).is_some()
+  }
+
+  fn drain_expired(
+    &mut self,
+    now: Instant,
+    timeout: Duration,
+  ) -> Vec<WindowId> {
+    let expired = self
+      .entries
+      .iter()
+      .filter(|(_, &ts)| now.saturating_duration_since(ts) >= timeout)
+      .map(|(&id, _)| id)
+      .collect::<Vec<_>>();
+    for id in &expired {
+      self.entries.remove(id);
+    }
+    expired
+  }
+
+  fn drain_all(&mut self) -> Vec<WindowId> {
+    self.entries.drain().map(|(id, _)| id).collect()
+  }
+}
+
+static PRE_HIDDEN: OnceLock<Mutex<PreHiddenRegistry>> = OnceLock::new();
+
+fn pre_hidden_registry() -> &'static Mutex<PreHiddenRegistry> {
+  PRE_HIDDEN.get_or_init(|| Mutex::new(PreHiddenRegistry::default()))
+}
+
+/// Removes `window_id` from the pre-hidden set and returns `true` if it
+/// had been pre-hidden on `EVENT_OBJECT_CREATE`.
+pub fn take_pre_hidden(window_id: WindowId) -> bool {
+  pre_hidden_registry()
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+    .take(window_id)
+}
+
+/// Strips `WS_EX_LAYERED` from `window_id` if it is still valid and
+/// layered, making it immediately opaque again.
+pub fn restore_pre_hidden_opacity(window_id: WindowId) {
+  unsafe {
+    restore_hwnd_opacity(HWND(window_id.0));
+  }
+}
+
+/// If `window_id` was pre-hidden, removes it from the registry and
+/// restores it to opaque immediately.
+pub fn restore_pre_hidden(window_id: WindowId) {
+  if take_pre_hidden(window_id) {
+    restore_pre_hidden_opacity(window_id);
+  }
+}
+
+fn restore_expired_pre_hidden() {
+  let expired = {
+    let mut guard = pre_hidden_registry()
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner);
+    if guard.entries.is_empty() {
+      return;
+    }
+    guard.drain_expired(Instant::now(), PRE_HIDE_FAILSAFE_TIMEOUT)
+  };
+
+  for id in expired {
+    restore_pre_hidden_opacity(id);
+  }
+}
+
+fn restore_all_pre_hidden() {
+  let all = pre_hidden_registry()
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+    .drain_all();
+
+  for id in all {
+    restore_pre_hidden_opacity(id);
+  }
+}
+
+unsafe fn restore_hwnd_opacity(hwnd: HWND) {
+  if hwnd.0 == 0 || !IsWindow(hwnd).as_bool() {
+    return;
+  }
+
+  let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  #[allow(clippy::cast_possible_wrap)]
+  let layered_flag = WS_EX_LAYERED.0 as isize;
+  if (ex_style & layered_flag) != 0 {
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !layered_flag);
+  }
+}
+
+/// Returns `true` if `handle` is a candidate top-level application window
+/// safe to pre-hide on `EVENT_OBJECT_CREATE`.
+unsafe fn should_pre_hide(handle: HWND) -> bool {
+  if GetAncestor(handle, GA_ROOT) != handle {
+    return false;
+  }
+
+  #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+  let style = GetWindowLongPtrW(handle, GWL_STYLE) as u32;
+  if (style & WS_CHILD.0) != 0 {
+    return false;
+  }
+
+  // Only pre-hide normal titled/resizable app windows.
+  if (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) == 0 {
+    return false;
+  }
+
+  #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+  let ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+  if (ex_style
+    & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0))
+    != 0
+  {
+    return false;
+  }
+
+  if GetWindow(handle, GW_OWNER) != HWND(0) && (style & WS_CAPTION.0) == 0
+  {
+    return false;
+  }
+
+  let mut cloaked = 0u32;
+  #[allow(clippy::cast_possible_truncation)]
+  let cloaked_ok = DwmGetWindowAttribute(
+    handle,
+    DWMWA_CLOAKED,
+    std::ptr::from_mut::<u32>(&mut cloaked).cast(),
+    std::mem::size_of::<u32>() as u32,
+  )
+  .is_ok();
+  !(cloaked_ok && cloaked != 0)
+}
+
+unsafe fn pre_hide_window(handle: HWND) {
+  if !should_pre_hide(handle) {
+    return;
+  }
+
+  let ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+  #[allow(clippy::cast_possible_wrap)]
+  let layered_flag = WS_EX_LAYERED.0 as isize;
+  SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style | layered_flag);
+  if SetLayeredWindowAttributes(handle, COLORREF(0), 0, LWA_ALPHA).is_ok()
+  {
+    pre_hidden_registry()
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(WindowId(handle.0), Instant::now());
+  } else {
+    SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style);
+  }
+}
 
 thread_local! {
   /// Sender for window events. For use with hook procedure.
@@ -42,6 +237,7 @@ pub struct WindowEventNotificationInner;
 pub(crate) struct WindowListener {
   hook_handles: Vec<HWINEVENTHOOK>,
   shell_hook_callback_id: Option<usize>,
+  pre_hide_timer_callback_id: Option<usize>,
   dispatcher: Dispatcher,
 }
 
@@ -71,9 +267,18 @@ impl WindowListener {
         })
         .ok();
 
+    let pre_hide_timer_callback_id = Self::hook_pre_hide_timer(dispatcher)
+      .inspect_err(|err| {
+        tracing::warn!(
+          "Failed to register pre-hide failsafe timer: {err}"
+        );
+      })
+      .ok();
+
     Ok(Self {
       hook_handles,
       shell_hook_callback_id,
+      pre_hide_timer_callback_id,
       dispatcher: dispatcher.clone(),
     })
   }
@@ -90,6 +295,40 @@ impl WindowListener {
     if let Some(id) = self.shell_hook_callback_id.take() {
       let _ = self.dispatcher.deregister_wndproc_callback(id);
     }
+
+    if let Some(id) = self.pre_hide_timer_callback_id.take() {
+      let message_window = HWND(self.dispatcher.message_window_handle());
+      let _ = self.dispatcher.dispatch_sync(move || unsafe {
+        let _ = KillTimer(message_window, PRE_HIDE_TIMER_ID);
+      });
+      let _ = self.dispatcher.deregister_wndproc_callback(id);
+    }
+
+    restore_all_pre_hidden();
+  }
+
+  /// Registers a periodic timer on the event loop's hidden message window
+  /// to restore any pre-hidden windows that exceeded the failsafe timeout.
+  fn hook_pre_hide_timer(dispatcher: &Dispatcher) -> crate::Result<usize> {
+    let message_window = HWND(dispatcher.message_window_handle());
+    dispatcher.dispatch_sync(move || unsafe {
+      SetTimer(
+        message_window,
+        PRE_HIDE_TIMER_ID,
+        PRE_HIDE_TIMER_INTERVAL_MS,
+        None,
+      );
+    })?;
+
+    dispatcher.register_wndproc_callback(Box::new(
+      move |_hwnd, message, wparam, _lparam| {
+        if message == WM_TIMER && wparam == PRE_HIDE_TIMER_ID {
+          restore_expired_pre_hidden();
+          return Some(0);
+        }
+        None
+      },
+    ))
   }
 
   /// Subscribes to shell hook notifications (`HSHELL_FLASH`) on the event
@@ -148,7 +387,7 @@ impl WindowListener {
   /// than a single hook covering all events.
   fn hook_win_events() -> crate::Result<Vec<HWINEVENTHOOK>> {
     let event_ranges = [
-      (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+      (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
       (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
       (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
       (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
@@ -205,6 +444,15 @@ impl WindowListener {
       return;
     }
 
+    restore_expired_pre_hidden();
+
+    if event_type == EVENT_OBJECT_CREATE {
+      unsafe {
+        pre_hide_window(handle);
+      }
+      return;
+    }
+
     let Some(event_tx) = EVENT_TX.with(|lock| lock.get().cloned()) else {
       return;
     };
@@ -212,10 +460,14 @@ impl WindowListener {
     let notification = crate::WindowEventNotification(None);
 
     let event = match event_type {
-      EVENT_OBJECT_DESTROY => WindowEvent::Destroyed {
-        window_id: WindowId(handle.0),
-        notification,
-      },
+      EVENT_OBJECT_DESTROY => {
+        let window_id = WindowId(handle.0);
+        let _ = take_pre_hidden(window_id);
+        WindowEvent::Destroyed {
+          window_id,
+          notification,
+        }
+      }
       EVENT_SYSTEM_FOREGROUND => WindowEvent::Focused {
         window: NativeWindow::new(handle.0).into(),
         notification,
@@ -270,5 +522,41 @@ impl WindowListener {
 impl Drop for WindowListener {
   fn drop(&mut self) {
     self.terminate();
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::{Duration, Instant};
+
+  use super::PreHiddenRegistry;
+  use crate::WindowId;
+
+  #[test]
+  fn take_removes_entry() {
+    let mut reg = PreHiddenRegistry::default();
+    let win = WindowId(123);
+    reg.insert(win, Instant::now());
+
+    assert!(reg.take(win));
+    assert!(!reg.take(win));
+  }
+
+  #[test]
+  fn drain_expired_only_returns_old_entries() {
+    let mut reg = PreHiddenRegistry::default();
+    let base = Instant::now();
+    let old = WindowId(1);
+    let fresh = WindowId(2);
+    reg.insert(old, base);
+    reg.insert(fresh, base + Duration::from_millis(500));
+
+    let expired = reg.drain_expired(
+      base + Duration::from_millis(700),
+      Duration::from_millis(600),
+    );
+    assert_eq!(expired, vec![old]);
+    assert!(reg.take(fresh));
+    assert!(!reg.take(old));
   }
 }
