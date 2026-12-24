@@ -1,0 +1,38 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@21dc36fb71dd22e3317045c0c31a3f4249868b17
+        with:
+          toolchain: nightly-2026-12-24
+          components: rustfmt
+          targets: x86_64-pc-windows-msvc
+
+      - uses: swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3
+        with:
+          shared-key: test-x86_64-pc-windows-msvc-${{ hashFiles('Cargo.lock') }}
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --check
+
+      - name: Run unit tests
+        run: cargo test --workspace --lib --bins --tests

@@ -39,12 +39,12 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: dtolnay/rust-toolchain@21dc36fb71dd22e3317045c0c31a3f4249868b17
         with:
           targets: ${{ matrix.target }}
-          toolchain: nightly
+          toolchain: nightly-2026-12-24
 
       - uses: swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3
         with:
@@ -72,7 +72,7 @@ jobs:
             "$SOURCE_DIR"/glazewm{,-cli,-watcher}.exe \
             "$UPLOAD_DIR/" 2>/dev/null || true
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           if-no-files-found: error
           name: build-${{ matrix.target }}

@@ -1,2 +1,4 @@
+# Pinned for reproducible CI and release builds.
+# Update periodically after verifying tests and release packaging.
 [toolchain]
-channel = "nightly"
+channel = "nightly-2026-12-24"

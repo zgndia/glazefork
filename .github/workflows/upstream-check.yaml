@@ -1,0 +1,54 @@
+name: Upstream sync check
+
+on:
+  schedule:
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check for new upstream commits
+        shell: bash
+        run: |
+          UPSTREAM="glzr-io/glazewm"
+          FORK="zgndia/glazewm"
+          TITLE="chore: sync upstream ${UPSTREAM} commits"
+          COMPARE_URL="https://github.com/${FORK}/compare/main...glzr-io:glazewm:main"
+
+          COMPARE_JSON="$(gh api "repos/${FORK}/compare/main...glzr-io:glazewm:main")"
+          AHEAD_BY="$(echo "$COMPARE_JSON" | jq -r '.ahead_by')"
+
+          if [ "$AHEAD_BY" -eq 0 ]; then
+            echo "Up to date with upstream ${UPSTREAM}:main."
+            exit 0
+          fi
+
+          COMMITS="$(echo "$COMPARE_JSON" | jq -r '.commits[-25:][] | "- `\(.sha[0:8])` \(.commit.message | split("\n")[0]) (@\(.author.login // .commit.author.name))"')"
+
+          BODY="$(cat <<EOF
+          Upstream \`${UPSTREAM}:main\` has **${AHEAD_BY}** new commit(s) not yet in \`${FORK}:main\`.
+
+          Compare: ${COMPARE_URL}
+
+          ### Recent upstream commits
+          ${COMMITS}
+          EOF
+          )"
+
+          EXISTING_ISSUE="$(gh issue list --repo "$FORK" --state open --search "in:title \"${TITLE}\"" --json number,title --jq ".[] | select(.title == \"${TITLE}\") | .number" | head -n1)"
+
+          if [ -n "$EXISTING_ISSUE" ]; then
+            gh issue edit "$EXISTING_ISSUE" --repo "$FORK" --body "$BODY"
+            echo "Updated issue #${EXISTING_ISSUE} (${AHEAD_BY} new upstream commits)."
+          else
+            gh issue create --repo "$FORK" --title "$TITLE" --body "$BODY"
+            echo "Created sync issue (${AHEAD_BY} new upstream commits)."
+          fi
