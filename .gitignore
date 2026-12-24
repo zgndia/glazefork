@@ -17,3 +17,9 @@ out/
 # vi files
 .*.swp
 .*.swo
+
+# Local-only agent/graphify files (never commit)
+graphify-out/
+.graphifyignore
+.logs/
+docs/KNOWN_ISSUES.md
