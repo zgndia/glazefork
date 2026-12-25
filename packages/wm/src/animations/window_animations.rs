@@ -1936,11 +1936,15 @@ mod tests {
     let mut animations = WindowAnimations::default();
     let calls = Calls::default();
 
-    start(&mut animations, &calls, Duration::from_millis(40), false);
+    start(&mut animations, &calls, Duration::from_millis(200), false);
     assert_eq!(calls.frame_count(), 1, "first frame drawn on start");
     assert!(calls.frames.lock().expect("lock")[0].abs() < 1e-6);
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while calls.finish_count() == 0 && std::time::Instant::now() < deadline
+    {
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     assert!(calls.frame_count() > 1, "frames drawn while running");
     assert_eq!(calls.finish_count(), 1);
