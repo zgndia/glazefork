@@ -1,6 +1,9 @@
 use std::{
   collections::HashMap,
-  sync::{mpsc as std_mpsc, Mutex, OnceLock, PoisonError},
+  sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc as std_mpsc, Mutex, OnceLock, PoisonError,
+  },
   thread::JoinHandle,
   time::{Duration, Instant},
 };
@@ -10,7 +13,13 @@ use windows::{
   core::w,
   Win32::{
     Foundation::{COLORREF, HWND, LPARAM, WPARAM},
-    Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+    Graphics::{
+      Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+      Gdi::{
+        RedrawWindow, HRGN, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
+        RDW_INVALIDATE,
+      },
+    },
     System::Threading::{
       GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
       THREAD_PRIORITY_HIGHEST,
@@ -19,18 +28,19 @@ use windows::{
       Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
       WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, DispatchMessageW, GetAncestor,
-        GetClassNameW, GetMessageW, GetWindow, GetWindowLongPtrW,
-        IsWindow, KillTimer, PeekMessageW, PostThreadMessageW,
-        RegisterShellHookWindow, RegisterWindowMessageW,
-        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-        TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE,
-        EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+        GetClassNameW, GetLayeredWindowAttributes, GetMessageW, GetWindow,
+        GetWindowLongPtrW, IsWindow, IsWindowVisible, KillTimer,
+        PeekMessageW, PostThreadMessageW, RegisterShellHookWindow,
+        RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer,
+        SetWindowLongPtrW, TranslateMessage, EVENT_OBJECT_CLOAKED,
+        EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
         EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
-        GW_OWNER, LWA_ALPHA, MSG, MSGFLT_ALLOW, OBJID_WINDOW, PM_NOREMOVE,
+        GW_OWNER, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+        LWA_COLORKEY, MSG, MSGFLT_ALLOW, OBJID_WINDOW, PM_NOREMOVE,
         WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_TIMER,
         WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_THICKFRAME,
@@ -56,21 +66,77 @@ const PRE_HIDE_TIMER_INTERVAL_MS: u32 = 250;
 /// unconditionally restored to opaque.
 const PRE_HIDE_FAILSAFE_TIMEOUT: Duration = Duration::from_millis(600);
 
+/// Maximum number of concurrent worker threads allowed to perform
+/// cross-thread `SetWindowLongPtrW(WS_EX_LAYERED)` calls so one busy
+/// target window cannot stall `EVENT_OBJECT_CREATE` handling for others.
+const MAX_PRE_HIDE_WORKERS: usize = 8;
+
+static ACTIVE_PRE_HIDE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct PreHideWorkerGuard;
+
+impl Drop for PreHideWorkerGuard {
+  fn drop(&mut self) {
+    ACTIVE_PRE_HIDE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+  }
+}
+
+fn try_acquire_pre_hide_worker() -> Option<PreHideWorkerGuard> {
+  ACTIVE_PRE_HIDE_WORKERS
+    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+      (count < MAX_PRE_HIDE_WORKERS).then_some(count + 1)
+    })
+    .ok()
+    .map(|_| PreHideWorkerGuard)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreHideState {
+  Pending,
+  Applied(Instant),
+}
+
 /// Tracks top-level windows temporarily made transparent (`alpha = 0`) on
 /// `EVENT_OBJECT_CREATE` so they never paint a center-screen flash before
 /// GlazeFork positions them.
 #[derive(Debug, Default)]
 struct PreHiddenRegistry {
-  entries: HashMap<WindowId, Instant>,
+  entries: HashMap<WindowId, PreHideState>,
 }
 
 impl PreHiddenRegistry {
-  fn insert(&mut self, window_id: WindowId, now: Instant) {
-    self.entries.insert(window_id, now);
+  fn mark_pending(&mut self, window_id: WindowId) -> bool {
+    if self.entries.contains_key(&window_id) {
+      return false;
+    }
+    self.entries.insert(window_id, PreHideState::Pending);
+    true
+  }
+
+  fn is_pending(&self, window_id: WindowId) -> bool {
+    matches!(self.entries.get(&window_id), Some(PreHideState::Pending))
+  }
+
+  fn mark_applied(&mut self, window_id: WindowId, now: Instant) -> bool {
+    if self.is_pending(window_id) {
+      self.entries.insert(window_id, PreHideState::Applied(now));
+      true
+    } else {
+      false
+    }
+  }
+
+  fn clear_pending(&mut self, window_id: WindowId) {
+    if self.is_pending(window_id) {
+      self.entries.remove(&window_id);
+    }
   }
 
   fn take(&mut self, window_id: WindowId) -> bool {
-    self.entries.remove(&window_id).is_some()
+    matches!(
+      self.entries.remove(&window_id),
+      Some(PreHideState::Applied(_))
+    )
   }
 
   fn drain_expired(
@@ -81,8 +147,14 @@ impl PreHiddenRegistry {
     let expired = self
       .entries
       .iter()
-      .filter(|(_, &ts)| now.saturating_duration_since(ts) >= timeout)
-      .map(|(&id, _)| id)
+      .filter_map(|(&id, state)| match *state {
+        PreHideState::Applied(ts)
+          if now.saturating_duration_since(ts) >= timeout =>
+        {
+          Some(id)
+        }
+        _ => None,
+      })
       .collect::<Vec<_>>();
     for id in &expired {
       self.entries.remove(id);
@@ -91,7 +163,13 @@ impl PreHiddenRegistry {
   }
 
   fn drain_all(&mut self) -> Vec<WindowId> {
-    self.entries.drain().map(|(id, _)| id).collect()
+    self
+      .entries
+      .drain()
+      .filter_map(|(id, state)| {
+        matches!(state, PreHideState::Applied(_)).then_some(id)
+      })
+      .collect()
   }
 }
 
@@ -101,8 +179,15 @@ fn pre_hidden_registry() -> &'static Mutex<PreHiddenRegistry> {
   PRE_HIDDEN.get_or_init(|| Mutex::new(PreHiddenRegistry::default()))
 }
 
-/// Removes `window_id` from the pre-hidden set and returns `true` if it
-/// had been pre-hidden on `EVENT_OBJECT_CREATE`.
+fn is_pre_hide_pending(window_id: WindowId) -> bool {
+  pre_hidden_registry()
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+    .is_pending(window_id)
+}
+
+/// Removes `window_id` from the pre-hidden set (canceling any in-flight
+/// worker) and returns `true` if `alpha = 0` had already been applied.
 pub fn take_pre_hidden(window_id: WindowId) -> bool {
   pre_hidden_registry()
     .lock()
@@ -111,7 +196,8 @@ pub fn take_pre_hidden(window_id: WindowId) -> bool {
 }
 
 /// Strips `WS_EX_LAYERED` from `window_id` if it is still valid and
-/// layered, making it immediately opaque again.
+/// fully transparent (`LWA_ALPHA = 0`), making it opaque again without
+/// clobbering user-configured transparency effects.
 pub fn restore_pre_hidden_opacity(window_id: WindowId) {
   unsafe {
     restore_hwnd_opacity(HWND(window_id.0));
@@ -161,9 +247,36 @@ unsafe fn restore_hwnd_opacity(hwnd: HWND) {
   let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   #[allow(clippy::cast_possible_wrap)]
   let layered_flag = WS_EX_LAYERED.0 as isize;
-  if (ex_style & layered_flag) != 0 {
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !layered_flag);
+  if (ex_style & layered_flag) == 0 {
+    return;
   }
+
+  let mut alpha = u8::MAX;
+  let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+  let ok = GetLayeredWindowAttributes(
+    hwnd,
+    None,
+    Some(&raw mut alpha),
+    Some(&raw mut flags),
+  )
+  .is_ok();
+  if !ok
+    || !flags.contains(LWA_ALPHA)
+    || flags.contains(LWA_COLORKEY)
+    || alpha != 0
+  {
+    return;
+  }
+
+  let _ =
+    SetLayeredWindowAttributes(hwnd, COLORREF(0), u8::MAX, LWA_ALPHA);
+  SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !layered_flag);
+  let _ = RedrawWindow(
+    hwnd,
+    None,
+    HRGN::default(),
+    RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
+  );
 }
 
 /// Returns `true` for transient browser transition windows whose
@@ -172,9 +285,33 @@ fn is_excluded_pre_hide_class(class_name: &str) -> bool {
   class_name == "MozillaTransitionWindowClass"
 }
 
+/// Returns `true` when window styles indicate a resizable top-level app
+/// window suitable for pre-hiding.
+///
+/// Requiring `WS_THICKFRAME` skips internal WinUI/COM message and adapter
+/// windows (e.g. `DcppUserAdapterWindowClass`,
+/// `SystemUserAdapterWindowClass`, `URL Moniker Notification Window`)
+/// that carry `WS_CAPTION` without being tileable app windows.
+fn is_pre_hide_style(style: u32, ex_style: u32) -> bool {
+  if (style & WS_CHILD.0) != 0 {
+    return false;
+  }
+
+  if (style & WS_THICKFRAME.0) == 0 {
+    return false;
+  }
+
+  (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0))
+    == 0
+}
+
 /// Returns `true` if `handle` is a candidate top-level application window
 /// safe to pre-hide on `EVENT_OBJECT_CREATE`.
 unsafe fn should_pre_hide(handle: HWND) -> bool {
+  if IsWindowVisible(handle).as_bool() {
+    return false;
+  }
+
   if GetAncestor(handle, GA_ROOT) != handle {
     return false;
   }
@@ -192,21 +329,9 @@ unsafe fn should_pre_hide(handle: HWND) -> bool {
 
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
   let style = GetWindowLongPtrW(handle, GWL_STYLE) as u32;
-  if (style & WS_CHILD.0) != 0 {
-    return false;
-  }
-
-  // Only pre-hide normal titled/resizable app windows.
-  if (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) == 0 {
-    return false;
-  }
-
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
   let ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
-  if (ex_style
-    & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0))
-    != 0
-  {
+  if !is_pre_hide_style(style, ex_style) {
     return false;
   }
 
@@ -227,23 +352,115 @@ unsafe fn should_pre_hide(handle: HWND) -> bool {
   !(cloaked_ok && cloaked != 0)
 }
 
+unsafe fn apply_pre_hide(hwnd: HWND) {
+  let window_id = WindowId(hwnd.0);
+  if !is_pre_hide_pending(window_id)
+    || !IsWindow(hwnd).as_bool()
+    || IsWindowVisible(hwnd).as_bool()
+  {
+    pre_hidden_registry()
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear_pending(window_id);
+    return;
+  }
+
+  let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  #[allow(clippy::cast_possible_wrap)]
+  let layered_flag = WS_EX_LAYERED.0 as isize;
+  if (ex_style & layered_flag) != 0 {
+    pre_hidden_registry()
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear_pending(window_id);
+    return;
+  }
+
+  // `SetWindowLongPtrW(GWL_EXSTYLE)` sends synchronous cross-thread
+  // `WM_STYLECHANGING`/`WM_STYLECHANGED`, so it runs on a bounded worker
+  // thread instead of blocking `PreHideThread`.
+  SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | layered_flag);
+
+  if !is_pre_hide_pending(window_id)
+    || !IsWindow(hwnd).as_bool()
+    || IsWindowVisible(hwnd).as_bool()
+  {
+    pre_hidden_registry()
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear_pending(window_id);
+    // Remove the transient `WS_EX_LAYERED` bit only if no caller has
+    // configured layered attributes on this window yet, so
+    // `layered_alpha_state()` never mistakes an aborted pre-hide for an
+    // opaque `UpdateLayeredWindow` surface.
+    let mut alpha = u8::MAX;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    let has_attrs = GetLayeredWindowAttributes(
+      hwnd,
+      None,
+      Some(&raw mut alpha),
+      Some(&raw mut flags),
+    )
+    .is_ok();
+    if !has_attrs
+      && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) == (ex_style | layered_flag)
+    {
+      SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+    }
+    return;
+  }
+
+  if SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok() {
+    let still_active = pre_hidden_registry()
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .mark_applied(window_id, Instant::now());
+    if !still_active {
+      restore_hwnd_opacity(hwnd);
+    }
+  } else {
+    pre_hidden_registry()
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear_pending(window_id);
+    let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if current_ex == (ex_style | layered_flag) {
+      SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+    }
+  }
+}
+
 unsafe fn pre_hide_window(handle: HWND) {
   if !should_pre_hide(handle) {
     return;
   }
 
-  let ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
-  #[allow(clippy::cast_possible_wrap)]
-  let layered_flag = WS_EX_LAYERED.0 as isize;
-  SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style | layered_flag);
-  if SetLayeredWindowAttributes(handle, COLORREF(0), 0, LWA_ALPHA).is_ok()
-  {
+  let Some(worker_guard) = try_acquire_pre_hide_worker() else {
+    return;
+  };
+
+  let window_id = WindowId(handle.0);
+  let inserted = pre_hidden_registry()
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+    .mark_pending(window_id);
+  if !inserted {
+    return;
+  }
+
+  let raw_hwnd = handle.0;
+  let spawn_res = std::thread::Builder::new()
+    .name("glazefork-pre-hide-worker".to_string())
+    .spawn(move || {
+      let _worker_guard = worker_guard;
+      apply_pre_hide(HWND(raw_hwnd));
+    });
+
+  if spawn_res.is_err() {
     pre_hidden_registry()
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .insert(WindowId(handle.0), Instant::now());
-  } else {
-    SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style);
+      .clear_pending(window_id);
   }
 }
 
@@ -671,28 +888,75 @@ mod tests {
   fn take_removes_entry() {
     let mut reg = PreHiddenRegistry::default();
     let win = WindowId(123);
-    reg.insert(win, Instant::now());
+    assert!(reg.mark_pending(win));
+    assert!(!reg.mark_pending(win));
+    assert!(reg.mark_applied(win, Instant::now()));
 
     assert!(reg.take(win));
     assert!(!reg.take(win));
   }
 
   #[test]
-  fn drain_expired_only_returns_old_entries() {
+  fn take_cancels_pending_without_reporting_applied() {
+    let mut reg = PreHiddenRegistry::default();
+    let win = WindowId(456);
+    assert!(reg.mark_pending(win));
+    assert!(reg.is_pending(win));
+    assert!(!reg.take(win));
+    assert!(!reg.is_pending(win));
+    assert!(!reg.mark_applied(win, Instant::now()));
+  }
+
+  #[test]
+  fn drain_expired_only_returns_old_applied_entries() {
     let mut reg = PreHiddenRegistry::default();
     let base = Instant::now();
+    let pending = WindowId(0);
     let old = WindowId(1);
     let fresh = WindowId(2);
-    reg.insert(old, base);
-    reg.insert(fresh, base + Duration::from_millis(500));
+    assert!(reg.mark_pending(pending));
+    assert!(reg.mark_pending(old));
+    assert!(reg.mark_applied(old, base));
+    assert!(reg.mark_pending(fresh));
+    assert!(reg.mark_applied(fresh, base + Duration::from_millis(500)));
 
     let expired = reg.drain_expired(
       base + Duration::from_millis(700),
       Duration::from_millis(600),
     );
     assert_eq!(expired, vec![old]);
+    assert!(reg.is_pending(pending));
     assert!(reg.take(fresh));
     assert!(!reg.take(old));
+  }
+
+  #[test]
+  fn pre_hide_style_requires_thickframe_and_excludes_helper_flags() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+      WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+      WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    };
+
+    // Real resizable app windows (`Notepad`, `CabinetWClass`: 0x04cf0000).
+    assert!(super::is_pre_hide_style(
+      WS_CAPTION.0 | WS_THICKFRAME.0,
+      0x100
+    ));
+    assert!(super::is_pre_hide_style(WS_THICKFRAME.0, 0));
+
+    // Internal WinUI/COM helper windows (0x04c00000: caption, no
+    // thickframe).
+    assert!(!super::is_pre_hide_style(WS_CAPTION.0, 0x100));
+    assert!(!super::is_pre_hide_style(WS_CHILD.0 | WS_THICKFRAME.0, 0));
+    assert!(!super::is_pre_hide_style(
+      WS_THICKFRAME.0,
+      WS_EX_TOOLWINDOW.0
+    ));
+    assert!(!super::is_pre_hide_style(
+      WS_THICKFRAME.0,
+      WS_EX_NOACTIVATE.0
+    ));
+    assert!(!super::is_pre_hide_style(WS_THICKFRAME.0, WS_EX_LAYERED.0));
   }
 
   #[test]
