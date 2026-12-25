@@ -434,9 +434,20 @@ impl NativeWindow {
       return true;
     };
 
-    let is_elevated = token_flag(process, TokenElevation);
+    let mut token = HANDLE::default();
+    let is_token_ok =
+      unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }
+        .is_ok();
+    let (target_elevated, target_ui_access) = if is_token_ok {
+      let elevated = query_token_flag(token, TokenElevation);
+      let ui_access = query_token_flag(token, TokenUIAccess);
+      let _ = unsafe { CloseHandle(token) };
+      (elevated, ui_access)
+    } else {
+      (None, None)
+    };
     let _ = unsafe { CloseHandle(process) };
-    is_elevated != Some(false)
+    is_target_out_of_reach(wm_has_reach, target_elevated, target_ui_access)
   }
 
   /// Implements [`NativeWindowWindowsExt::has_window_style`].
@@ -1102,14 +1113,10 @@ fn desktop_window() -> NativeWindow {
   NativeWindow::new(handle.0)
 }
 
-fn token_flag(
-  process: HANDLE,
+fn query_token_flag(
+  token: HANDLE,
   class: TOKEN_INFORMATION_CLASS,
 ) -> Option<bool> {
-  let mut token = HANDLE::default();
-  unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }
-    .ok()?;
-
   let mut value = 0u32;
   let mut length = 0u32;
   #[allow(clippy::cast_possible_truncation)]
@@ -1122,8 +1129,32 @@ fn token_flag(
       &raw mut length,
     )
   };
-  let _ = unsafe { CloseHandle(token) };
   result.ok().map(|()| value != 0)
+}
+
+fn token_flag(
+  process: HANDLE,
+  class: TOKEN_INFORMATION_CLASS,
+) -> Option<bool> {
+  let mut token = HANDLE::default();
+  unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }
+    .ok()?;
+
+  let flag = query_token_flag(token, class);
+  let _ = unsafe { CloseHandle(token) };
+  flag
+}
+
+fn is_target_out_of_reach(
+  wm_has_reach: bool,
+  target_elevated: Option<bool>,
+  target_ui_access: Option<bool>,
+) -> bool {
+  if wm_has_reach {
+    return false;
+  }
+
+  target_elevated != Some(false) || target_ui_access != Some(false)
 }
 
 const MAX_OWNER_WALK: usize = 32;
@@ -1230,7 +1261,8 @@ fn on_top_past(
 #[cfg(test)]
 mod tests {
   use super::{
-    directly_behind_past_owned, on_top_past, owner_chain_contains,
+    directly_behind_past_owned, is_target_out_of_reach, on_top_past,
+    owner_chain_contains,
   };
 
   fn owner_of(hwnd: isize) -> isize {
@@ -1278,5 +1310,21 @@ mod tests {
     assert!(on_top_past(1, prev_of, |above| above != 1));
     assert!(!on_top_past(11, prev_of, |above| above != 1));
     assert!(on_top_past(10, prev_of, |_| false));
+  }
+
+  #[test]
+  fn target_out_of_reach_respects_wm_reach_elevation_and_ui_access() {
+    // Elevated / UIAccess WM can always reach targets.
+    assert!(!is_target_out_of_reach(true, Some(true), Some(true)));
+    assert!(!is_target_out_of_reach(true, None, None));
+
+    // Unelevated WM can only reach unelevated, non-UIAccess targets.
+    assert!(!is_target_out_of_reach(false, Some(false), Some(false)));
+    assert!(is_target_out_of_reach(false, Some(true), Some(false)));
+    assert!(is_target_out_of_reach(false, Some(false), Some(true)));
+    assert!(is_target_out_of_reach(false, Some(true), Some(true)));
+    assert!(is_target_out_of_reach(false, None, Some(false)));
+    assert!(is_target_out_of_reach(false, Some(false), None));
+    assert!(is_target_out_of_reach(false, None, None));
   }
 }

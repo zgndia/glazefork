@@ -349,7 +349,11 @@ unsafe fn should_pre_hide(handle: HWND) -> bool {
     std::mem::size_of::<u32>() as u32,
   )
   .is_ok();
-  !(cloaked_ok && cloaked != 0)
+  if cloaked_ok && cloaked != 0 {
+    return false;
+  }
+
+  !NativeWindow::new(handle.0).is_out_of_reach()
 }
 
 unsafe fn apply_pre_hide(hwnd: HWND) {

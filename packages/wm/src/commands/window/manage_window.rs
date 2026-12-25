@@ -143,6 +143,19 @@ fn check_is_manageable(
     return Ok(None);
   }
 
+  #[cfg(target_os = "windows")]
+  {
+    use wm_platform::NativeWindowWindowsExt;
+
+    if native_window.is_out_of_reach() {
+      tracing::debug!(
+        "Skipping out-of-reach elevated/UIAccess window: {:?}",
+        native_window.id()
+      );
+      return Ok(None);
+    }
+  }
+
   #[cfg(target_os = "macos")]
   {
     use wm_platform::NativeWindowExtMacOs;
