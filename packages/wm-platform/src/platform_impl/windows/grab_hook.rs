@@ -361,10 +361,23 @@ impl Drop for GrabHook {
   }
 }
 
+/// Arms modifier-release masking for the next `Win` or `Alt` key-up so
+/// an intercepted shortcut doesn't open the Start menu or menu bar.
+pub(crate) fn arm_mask_on_release() {
+  MASK_ON_RELEASE.store(true, Ordering::Relaxed);
+}
+
+/// Clears any armed modifier-release mask without injecting `MASK_KEY`
+/// (used when a key remapper such as `PowerToys` already released and
+/// masked the modifier).
+pub(crate) fn clear_mask_on_release() {
+  MASK_ON_RELEASE.store(false, Ordering::Relaxed);
+}
+
 /// Called by the keyboard hook for every key event. Right before the
-/// release of a modifier that was held during a grab reaches the OS, taps
-/// an unassigned key so that the release doesn't open the Start menu (or
-/// the menu bar for Alt).
+/// release of a modifier that was held during a grab or intercepted
+/// shortcut reaches the OS, taps an unassigned key so that the release
+/// doesn't open the Start menu (or the menu bar for Alt).
 pub(crate) fn mask_on_release(vk: u16, is_keypress: bool) {
   if is_keypress
     || ![VK_LWIN, VK_RWIN, VK_LMENU, VK_RMENU]
