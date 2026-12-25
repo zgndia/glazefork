@@ -36,6 +36,7 @@ struct SplitContainerInner {
   tiling_size: f32,
   tiling_direction: TilingDirection,
   tiling_layout: TilingLayout,
+  auto_accordion: bool,
   gaps_config: GapsConfig,
 }
 
@@ -52,6 +53,7 @@ impl SplitContainer {
       tiling_size: 1.0,
       tiling_direction,
       tiling_layout: TilingLayout::default(),
+      auto_accordion: false,
       gaps_config,
     };
 

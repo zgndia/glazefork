@@ -12,7 +12,10 @@ use wm_platform::{NativeWindow, Rect};
 use crate::{
   animations::AnimationKind,
   commands::{
-    container::{flatten_split_container, move_container_within_tree},
+    container::{
+      enforce_size_limits, flatten_split_container,
+      move_container_within_tree,
+    },
     window::update_window_state,
   },
   events::handle_window_moved_or_resized_end,
@@ -404,58 +407,136 @@ pub fn handle_window_moved_or_resized(
       WindowState::Tiling
         if window.display_state() == DisplayState::Shown =>
       {
-        if let Ok(expected) = window.to_rect() {
-          let props = window.native_properties();
-          let next_min_w =
-            if (frame_position.x() - expected.x()).abs() <= 4 {
-              update_observed_min_size(
-                frame_position.width(),
-                expected.width(),
-                props.min_tiling_width,
-              )
-            } else {
-              MinSizeUpdate::Unchanged
-            };
-          let next_min_h =
-            if (frame_position.y() - expected.y()).abs() <= 4 {
-              update_observed_min_size(
-                frame_position.height(),
-                expected.height(),
-                props.min_tiling_height,
-              )
-            } else {
-              MinSizeUpdate::Unchanged
-            };
-
-          if next_min_w != MinSizeUpdate::Unchanged
-            || next_min_h != MinSizeUpdate::Unchanged
-          {
-            window.update_native_properties(|p| {
-              match next_min_w {
-                MinSizeUpdate::Set(w) => p.min_tiling_width = Some(w),
-                MinSizeUpdate::Clear => p.min_tiling_width = None,
-                MinSizeUpdate::Unchanged => {}
-              }
-              match next_min_h {
-                MinSizeUpdate::Set(h) => p.min_tiling_height = Some(h),
-                MinSizeUpdate::Clear => p.min_tiling_height = None,
-                MinSizeUpdate::Unchanged => {}
-              }
-            });
-
-            if let Some(parent) = window.parent() {
-              state
-                .pending_sync
-                .queue_containers_to_redraw(parent.tiling_children());
-            }
-          }
-        }
+        observe_tiling_size_limits(&window, &frame_position, state);
       }
       WindowState::Tiling | WindowState::Minimized => {}
     }
   }
 
   Ok(())
+}
+
+/// Compares `frame_position` against `window`'s expected tiled rect,
+/// updating observed min/max size constraints, running
+/// `enforce_size_limits`, and queueing redraws when a constraint changes.
+///
+/// Returns `true` if any observed constraint changed.
+pub fn observe_tiling_size_limits(
+  window: &WindowContainer,
+  frame_position: &Rect,
+  state: &mut WmState,
+) -> bool {
+  if window.state() != WindowState::Tiling
+    || window.display_state() != DisplayState::Shown
+  {
+    return false;
+  }
+
+  let Ok(expected) = window.to_rect() else {
+    return false;
+  };
+  let props = window.native_properties();
+  let next_min_w = if (frame_position.x() - expected.x()).abs() <= 4 {
+    update_observed_min_size(
+      frame_position.width(),
+      expected.width(),
+      props.min_tiling_width,
+    )
+  } else {
+    MinSizeUpdate::Unchanged
+  };
+  let next_min_h = if (frame_position.y() - expected.y()).abs() <= 4 {
+    update_observed_min_size(
+      frame_position.height(),
+      expected.height(),
+      props.min_tiling_height,
+    )
+  } else {
+    MinSizeUpdate::Unchanged
+  };
+
+  let next_max_w = if (frame_position.x() - expected.x()).abs() <= 4 {
+    update_observed_max_size(
+      frame_position.width(),
+      expected.width(),
+      props.max_tiling_width,
+    )
+  } else {
+    MinSizeUpdate::Unchanged
+  };
+  let next_max_h = if (frame_position.y() - expected.y()).abs() <= 4 {
+    update_observed_max_size(
+      frame_position.height(),
+      expected.height(),
+      props.max_tiling_height,
+    )
+  } else {
+    MinSizeUpdate::Unchanged
+  };
+
+  if next_min_w == MinSizeUpdate::Unchanged
+    && next_min_h == MinSizeUpdate::Unchanged
+    && next_max_w == MinSizeUpdate::Unchanged
+    && next_max_h == MinSizeUpdate::Unchanged
+  {
+    return false;
+  }
+
+  window.update_native_properties(|p| {
+    apply_limit_pair(
+      &mut p.min_tiling_width,
+      &mut p.max_tiling_width,
+      next_min_w,
+      next_max_w,
+    );
+    apply_limit_pair(
+      &mut p.min_tiling_height,
+      &mut p.max_tiling_height,
+      next_min_h,
+      next_max_h,
+    );
+  });
+
+  if let Some(workspace) = window.workspace() {
+    let layout_changed =
+      enforce_size_limits(&workspace, state).unwrap_or(false);
+    state
+      .pending_sync
+      .queue_containers_to_redraw(workspace.tiling_children());
+    if layout_changed {
+      state.pending_sync.queue_workspace_to_reorder(workspace);
+    }
+  }
+
+  true
+}
+
+fn apply_limit_pair(
+  min_slot: &mut Option<i32>,
+  max_slot: &mut Option<i32>,
+  next_min: MinSizeUpdate,
+  next_max: MinSizeUpdate,
+) {
+  match next_min {
+    MinSizeUpdate::Set(v) => {
+      *min_slot = Some(v);
+      if max_slot.is_some_and(|mx| mx < v) {
+        *max_slot = None;
+      }
+    }
+    MinSizeUpdate::Clear => *min_slot = None,
+    MinSizeUpdate::Unchanged => {}
+  }
+  match next_max {
+    MinSizeUpdate::Set(v) => {
+      *max_slot = Some(v);
+      if min_slot.is_some_and(|mn| mn > v) {
+        *min_slot = None;
+      }
+    }
+    MinSizeUpdate::Clear => *max_slot = None,
+    MinSizeUpdate::Unchanged => {}
+  }
 }
 
 // TODO: Move to shared location. `handle_window_moved_or_resized_end.rs`
@@ -651,6 +732,36 @@ fn update_observed_min_size(
   MinSizeUpdate::Unchanged
 }
 
+/// Updates an observed window maximum dimension when an app refuses to
+/// expand to its expected tiled size, returning `MinSizeUpdate::Unchanged`
+/// when unchanged so callers avoid redundant redraw loops.
+fn update_observed_max_size(
+  observed: i32,
+  expected: i32,
+  current_max: Option<i32>,
+) -> MinSizeUpdate {
+  const TOLERANCE_PX: i32 = 4;
+
+  if expected > 0 && observed > 0 && observed < expected - TOLERANCE_PX {
+    if current_max.is_none_or(|mx| (mx - observed).abs() > 2) {
+      return MinSizeUpdate::Set(observed);
+    }
+    return MinSizeUpdate::Unchanged;
+  }
+
+  if let Some(mx) = current_max {
+    if observed > mx + 2 {
+      return if observed >= expected - 2 {
+        MinSizeUpdate::Clear
+      } else {
+        MinSizeUpdate::Set(observed)
+      };
+    }
+  }
+
+  MinSizeUpdate::Unchanged
+}
+
 /// Gets whether the window is in the corner of the monitor.
 fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
   // Visible portion of the window used when positioning windows in the
@@ -730,5 +841,93 @@ mod tests {
       super::update_observed_min_size(622, 620, None),
       MinSizeUpdate::Unchanged
     );
+  }
+
+  #[test]
+  fn records_updates_and_clears_observed_max_size() {
+    use super::MinSizeUpdate;
+    assert_eq!(
+      super::update_observed_max_size(500, 900, None),
+      MinSizeUpdate::Set(500)
+    );
+    assert_eq!(
+      super::update_observed_max_size(500, 900, Some(500)),
+      MinSizeUpdate::Unchanged
+    );
+    assert_eq!(
+      super::update_observed_max_size(450, 900, Some(500)),
+      MinSizeUpdate::Set(450)
+    );
+    assert_eq!(
+      super::update_observed_max_size(600, 900, Some(500)),
+      MinSizeUpdate::Set(600)
+    );
+    assert_eq!(
+      super::update_observed_max_size(900, 900, Some(500)),
+      MinSizeUpdate::Clear
+    );
+    assert_eq!(
+      super::update_observed_max_size(898, 900, None),
+      MinSizeUpdate::Unchanged
+    );
+  }
+
+  #[test]
+  fn observe_tiling_size_limits_flips_layout_when_both_siblings_clamp() {
+    use tokio::sync::mpsc;
+    use wm_common::{GapsConfig, TilingDirection};
+    use wm_platform::Dispatcher;
+
+    use crate::{
+      commands::container::attach_container,
+      models::{Monitor, TilingWindow, WindowContainer, Workspace},
+      traits::{PositionGetters, TilingDirectionGetters},
+      wm_state::WmState,
+    };
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+
+    let a = TilingWindow::mock().call();
+    let b = TilingWindow::mock().call();
+    let workspace = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .gaps_config(GapsConfig::default())
+      .tiling_containers(vec![a.clone().into(), b.clone().into()])
+      .call();
+    let monitor =
+      Monitor::mock().workspaces(vec![workspace.clone()]).call();
+    attach_container(
+      &monitor.into(),
+      &state.root_container.clone().into(),
+      None,
+    )
+    .expect("attach monitor");
+
+    let a_rect = a.to_rect().expect("a rect");
+    let a_clamped =
+      Rect::from_xy(a_rect.x(), a_rect.y(), 900, a_rect.height());
+
+    let a_wc: WindowContainer = a.into();
+    let b_wc: WindowContainer = b.into();
+    assert!(super::observe_tiling_size_limits(
+      &a_wc, &a_clamped, &mut state
+    ));
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Horizontal);
+    let b_after_redist = b_wc.to_rect().expect("b redistributed rect");
+    let b_clamped_after = Rect::from_xy(
+      b_after_redist.x(),
+      b_after_redist.y(),
+      900,
+      b_after_redist.height(),
+    );
+    assert!(super::observe_tiling_size_limits(
+      &b_wc,
+      &b_clamped_after,
+      &mut state
+    ));
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Vertical);
+    assert!(!state.pending_sync.containers_to_redraw().is_empty());
   }
 }

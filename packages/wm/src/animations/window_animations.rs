@@ -354,6 +354,8 @@ struct StepsDriverEntry {
   began: bool,
   cancelled: Arc<AtomicBool>,
   done: Arc<AtomicBool>,
+  notify_on_finish:
+    Option<(WindowId, tokio::sync::mpsc::UnboundedSender<WindowId>)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -377,6 +379,8 @@ struct ProxyDriverEntry {
   focus_on_start: bool,
   fade_in: bool,
   shared: ProxySharedState,
+  notify_on_finish:
+    Option<(WindowId, tokio::sync::mpsc::UnboundedSender<WindowId>)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -764,6 +768,9 @@ fn driver_thread_main(
           let p = progress(active_elapsed, s.duration);
           if !advance(&s.steps, p, s.easing) {
             s.done.store(true, Ordering::Release);
+            if let Some((window_id, tx)) = &s.notify_on_finish {
+              let _ = tx.send(*window_id);
+            }
             finished_tokens.push(token);
           }
         }
@@ -933,6 +940,9 @@ fn driver_thread_main(
 
             if active_elapsed >= p.total_duration {
               p.shared.done.store(true, Ordering::Release);
+              if let Some((window_id, tx)) = &p.notify_on_finish {
+                let _ = tx.send(*window_id);
+              }
               finished_tokens.push(token);
             }
           }
@@ -1064,6 +1074,8 @@ pub struct WindowAnimations {
   display_refresh_rate_bits: Arc<AtomicU32>,
   #[cfg(target_os = "windows")]
   next_token: u64,
+  #[cfg(target_os = "windows")]
+  move_finished_tx: Option<tokio::sync::mpsc::UnboundedSender<WindowId>>,
 }
 
 impl Default for WindowAnimations {
@@ -1078,11 +1090,23 @@ impl Default for WindowAnimations {
       )),
       #[cfg(target_os = "windows")]
       next_token: 0,
+      #[cfg(target_os = "windows")]
+      move_finished_tx: None,
     }
   }
 }
 
 impl WindowAnimations {
+  /// Registers a channel notified whenever a `Move` animation completes
+  /// naturally (not when cancelled), so callers can inspect observed OS
+  /// frame clamping once `SetWindowPos` has landed.
+  #[cfg(target_os = "windows")]
+  pub fn set_move_finished_tx(
+    &mut self,
+    tx: tokio::sync::mpsc::UnboundedSender<WindowId>,
+  ) {
+    self.move_finished_tx = Some(tx);
+  }
   /// Updates the reference display refresh rate used by the animation
   /// driver for command coalescing, `DwmFlush` fallback sleep, and
   /// per-window frame pacing.
@@ -1172,6 +1196,12 @@ impl WindowAnimations {
     }
 
     if !advance(&steps, first_progress, easing) {
+      #[cfg(target_os = "windows")]
+      if kind == AnimationKind::Move {
+        if let Some(tx) = &self.move_finished_tx {
+          let _ = tx.send(window_id);
+        }
+      }
       return;
     }
 
@@ -1180,6 +1210,10 @@ impl WindowAnimations {
       let token = self.alloc_token();
       let cancelled = Arc::new(AtomicBool::new(false));
       let done = Arc::new(AtomicBool::new(false));
+      let notify_on_finish = (kind == AnimationKind::Move)
+        .then(|| self.move_finished_tx.clone())
+        .flatten()
+        .map(|tx| (window_id, tx));
       let entry = DriverEntry::Steps(StepsDriverEntry {
         steps: Arc::clone(&steps),
         started_at: now,
@@ -1191,6 +1225,7 @@ impl WindowAnimations {
         began: delay.is_zero(),
         cancelled: Arc::clone(&cancelled),
         done: Arc::clone(&done),
+        notify_on_finish,
       });
       self.ensure_driver().push_entry(token, entry);
 
@@ -1331,6 +1366,8 @@ impl WindowAnimations {
       done: Arc::clone(&done),
     };
 
+    let notify_on_finish =
+      self.move_finished_tx.clone().map(|tx| (window_id, tx));
     let last_visible = spec.from_visible.clone();
     self.ensure_driver().push_entry(
       token,
@@ -1353,6 +1390,7 @@ impl WindowAnimations {
         focus_on_start: spec.focus_on_start,
         fade_in: spec.fade_in,
         shared: shared_for_driver,
+        notify_on_finish,
       }),
     );
 
@@ -1671,6 +1709,17 @@ impl WindowAnimations {
         !animation.is_finished()
           && animation.target.as_ref() == Some(target)
       })
+  }
+
+  /// Whether the window has an active (unfinished) `Move` animation,
+  /// excluding the post-completion `SETTLE_TIME` tail.
+  #[cfg(target_os = "windows")]
+  #[must_use]
+  pub fn is_move_active(&self, window_id: WindowId) -> bool {
+    self
+      .running
+      .get(&(window_id, AnimationKind::Move))
+      .is_some_and(|animation| !animation.is_finished())
   }
 
   /// Whether the window is running an animation of the given kind, or
@@ -2418,5 +2467,53 @@ mod tests {
     let scheduled = stall_next.expect("rescheduled");
     assert!(scheduled > after_stall);
     assert!(scheduled <= after_stall + target_60);
+  }
+
+  #[cfg(target_os = "windows")]
+  #[tokio::test]
+  async fn notifies_move_finished_only_on_natural_move_completion() {
+    let mut animations = WindowAnimations::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    animations.set_move_finished_tx(tx);
+
+    let calls = Calls::default();
+
+    // Focus animation completing naturally does not notify.
+    start(&mut animations, &calls, Duration::from_millis(25), false);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(rx.try_recv().is_err());
+
+    // Cancelled move animation does not notify.
+    animations.start(
+      WINDOW,
+      AnimationKind::Move,
+      Duration::from_secs(10),
+      AnimationEasing::Linear,
+      None,
+      calls.steps(false),
+    );
+    assert!(animations.is_move_active(WINDOW));
+    animations.cancel(WINDOW, AnimationKind::Move);
+    assert!(!animations.is_move_active(WINDOW));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(rx.try_recv().is_err());
+
+    // Naturally completing move animation notifies even while still
+    // settling.
+    animations.start(
+      WINDOW,
+      AnimationKind::Move,
+      Duration::from_millis(25),
+      AnimationEasing::Linear,
+      None,
+      calls.steps(false),
+    );
+    let finished_id =
+      tokio::time::timeout(Duration::from_millis(250), rx.recv())
+        .await
+        .expect("move finished timeout")
+        .expect("channel open");
+    assert_eq!(finished_id, WINDOW);
+    assert!(!animations.is_move_active(WINDOW));
   }
 }

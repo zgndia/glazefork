@@ -34,6 +34,7 @@ struct WorkspaceInner {
   gaps_config: GapsConfig,
   tiling_direction: TilingDirection,
   tiling_layout: TilingLayout,
+  auto_accordion: bool,
   is_special: bool,
 }
 
@@ -67,6 +68,7 @@ impl Workspace {
       gaps_config,
       tiling_direction,
       tiling_layout,
+      auto_accordion: false,
       is_special,
     };
 
@@ -98,6 +100,11 @@ impl Workspace {
 
   pub fn set_gaps_config(&self, gaps_config: GapsConfig) {
     self.0.borrow_mut().gaps_config = gaps_config;
+  }
+
+  /// Underlying gaps configuration for this workspace.
+  pub fn gaps_config(&self) -> GapsConfig {
+    self.0.borrow().gaps_config.clone()
   }
 
   /// Effective outer gaps for this workspace.

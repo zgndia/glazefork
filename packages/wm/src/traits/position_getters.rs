@@ -93,15 +93,90 @@ fn accordion_paddings(
   }
 }
 
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn distribute_over_constrained(available: i32, mins: &[i32]) -> Vec<i32> {
+  let n = mins.len();
+  let total_min: i64 = mins.iter().map(|&m| i64::from(m)).sum();
+  let mut lengths = vec![0i32; n];
+  let mut assigned = 0i32;
+  for i in 0..n {
+    let share = if total_min > 0 {
+      ((f64::from(available) * f64::from(mins[i])) / total_min as f64)
+        .round() as i32
+    } else {
+      (f64::from(available) / n as f64).round() as i32
+    };
+    let clamped = share.clamp(0, available - assigned);
+    lengths[i] = clamped;
+    assigned += clamped;
+  }
+  if let Some(last) = lengths.last_mut() {
+    *last = (*last + (available - assigned)).max(0);
+  }
+  lengths
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn assign_bounded_shares(
+  fixed: &mut [Option<i32>],
+  active_indices: &[usize],
+  weights: &[f32],
+  mins: &[i32],
+  maxs: &[Option<i32>],
+  remaining: i32,
+) {
+  let raw_weight_sum: f32 =
+    active_indices.iter().map(|&i| weights[i].max(0.0)).sum();
+  let equal_fallback = raw_weight_sum <= 0.0;
+  let weight_sum = if equal_fallback {
+    active_indices.len() as f32
+  } else {
+    raw_weight_sum
+  };
+
+  let mut assigned = 0i32;
+  for &i in active_indices {
+    let w = if equal_fallback {
+      1.0
+    } else {
+      weights[i].max(0.0)
+    };
+    let share =
+      (f64::from(remaining) * f64::from(w / weight_sum)).round() as i32;
+    let upper = maxs[i].unwrap_or(remaining).min(remaining - assigned);
+    let clamped = share.clamp(mins[i].min(upper), upper);
+    fixed[i] = Some(clamped);
+    assigned += clamped;
+  }
+
+  let mut diff = remaining - assigned;
+  if diff != 0 {
+    for &i in active_indices.iter().rev() {
+      if let Some(ref mut v) = fixed[i] {
+        let lo = mins[i];
+        let hi = maxs[i].unwrap_or(i32::MAX);
+        let next = (*v + diff).clamp(lo, hi);
+        diff -= next - *v;
+        *v = next;
+        if diff == 0 {
+          break;
+        }
+      }
+    }
+  }
+}
+
 /// Distributes `available` pixels across sibling tiles proportional to
-/// `weights`, honoring per-tile `min_lengths` via iterative water-filling
-/// so oversized minimum-width windows never overlap their siblings.
+/// `weights`, honoring both per-tile lower bounds (`min_lengths`) and
+/// upper bounds (`max_lengths`) so limited windows redistribute surplus
+/// or deficit space to unconstrained siblings without overlapping.
 #[must_use]
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-pub fn distribute_tile_lengths(
+pub fn distribute_tile_lengths_with_bounds(
   available: i32,
   weights: &[f32],
   min_lengths: &[i32],
+  max_lengths: &[Option<i32>],
 ) -> Vec<i32> {
   let n = weights.len();
   if n == 0 {
@@ -114,26 +189,19 @@ pub fn distribute_tile_lengths(
   let mins: Vec<i32> = (0..n)
     .map(|i| min_lengths.get(i).copied().unwrap_or(0).max(0))
     .collect();
+  let maxs: Vec<Option<i32>> = (0..n)
+    .map(|i| {
+      max_lengths
+        .get(i)
+        .copied()
+        .flatten()
+        .map(|mx| mx.max(mins[i]))
+    })
+    .collect();
   let total_min: i64 = mins.iter().map(|&m| i64::from(m)).sum();
 
   if total_min >= i64::from(available) {
-    let mut lengths = vec![0i32; n];
-    let mut assigned = 0i32;
-    for i in 0..n {
-      let share = if total_min > 0 {
-        ((f64::from(available) * f64::from(mins[i])) / total_min as f64)
-          .round() as i32
-      } else {
-        (f64::from(available) / n as f64).round() as i32
-      };
-      let clamped = share.clamp(0, available - assigned);
-      lengths[i] = clamped;
-      assigned += clamped;
-    }
-    if let Some(last) = lengths.last_mut() {
-      *last = (*last + (available - assigned)).max(0);
-    }
-    return lengths;
+    return distribute_over_constrained(available, &mins);
   }
 
   let mut fixed: Vec<Option<i32>> = vec![None; n];
@@ -160,44 +228,101 @@ pub fn distribute_tile_lengths(
       raw_weight_sum
     };
 
-    let mut newly_fixed = false;
+    let mut min_violations = Vec::new();
+    let mut max_violations = Vec::new();
+    let mut deficit = 0.0f64;
+    let mut surplus = 0.0f64;
+
     for &i in &active_indices {
       let w = if equal_fallback {
         1.0
       } else {
         weights[i].max(0.0)
       };
-      let share = (remaining as f32) * (w / weight_sum);
-      if share < mins[i] as f32 {
-        fixed[i] = Some(mins[i]);
-        newly_fixed = true;
+      let share = f64::from(remaining) * f64::from(w / weight_sum);
+      if share < f64::from(mins[i]) {
+        deficit += f64::from(mins[i]) - share;
+        min_violations.push(i);
+      } else if let Some(mx) = maxs[i] {
+        if share > f64::from(mx) {
+          surplus += share - f64::from(mx);
+          max_violations.push((i, mx));
+        }
       }
     }
 
-    if !newly_fixed {
-      let mut assigned = 0i32;
-      for &i in &active_indices {
-        let w = if equal_fallback {
-          1.0
-        } else {
-          weights[i].max(0.0)
-        };
-        let share = ((remaining as f32) * (w / weight_sum)).round() as i32;
-        let clamped = share.clamp(0, remaining - assigned);
-        fixed[i] = Some(clamped);
-        assigned += clamped;
-      }
-      if let Some(&last_idx) = active_indices.last() {
-        let diff = remaining - assigned;
-        if let Some(ref mut v) = fixed[last_idx] {
-          *v = (*v + diff).max(0);
+    if !min_violations.is_empty() || !max_violations.is_empty() {
+      if deficit >= surplus && !min_violations.is_empty() {
+        for i in min_violations {
+          fixed[i] = Some(mins[i]);
+        }
+      } else {
+        for (i, mx) in max_violations {
+          fixed[i] = Some(mx);
         }
       }
-      break;
+      continue;
     }
+
+    assign_bounded_shares(
+      &mut fixed,
+      &active_indices,
+      weights,
+      &mins,
+      &maxs,
+      remaining,
+    );
+    break;
   }
 
   fixed.into_iter().map(|v| v.unwrap_or(0)).collect()
+}
+
+/// Computes the maximum pixel length accepted by `container` along
+/// `direction` when all descendant windows enforce observed maximum
+/// bounds.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+pub fn max_tiling_length(
+  container: &TilingContainer,
+  direction: &TilingDirection,
+) -> Option<i32> {
+  use crate::traits::WindowGetters;
+
+  match container {
+    TilingContainer::TilingWindow(window) => {
+      let props = window.native_properties();
+      match direction {
+        TilingDirection::Horizontal => props.max_tiling_width,
+        TilingDirection::Vertical => props.max_tiling_height,
+      }
+    }
+    TilingContainer::Split(split) => {
+      let children = split.tiling_children().collect::<Vec<_>>();
+      if children.is_empty() {
+        return None;
+      }
+
+      let child_maxs = children
+        .iter()
+        .map(|child| max_tiling_length(child, direction))
+        .collect::<Option<Vec<_>>>()?;
+
+      if split.tiling_layout() == TilingLayout::Tiles
+        && split.tiling_direction() == *direction
+      {
+        let inner_gap =
+          split.inner_gaps().map_or(0, |(h, v)| match direction {
+            TilingDirection::Horizontal => h,
+            TilingDirection::Vertical => v,
+          });
+        let gap_total = inner_gap * (children.len() as i32 - 1);
+        Some(child_maxs.into_iter().sum::<i32>() + gap_total)
+      } else {
+        child_maxs.into_iter().max()
+      }
+    }
+  }
 }
 
 /// Computes the minimum pixel length required by `container` along
@@ -307,6 +432,12 @@ macro_rules! impl_position_getters_as_resizable {
             $crate::traits::min_tiling_length(child, &direction)
           })
           .collect::<Vec<_>>();
+        let max_lengths = siblings
+          .iter()
+          .map(|child| {
+            $crate::traits::max_tiling_length(child, &direction)
+          })
+          .collect::<Vec<_>>();
 
         #[allow(
           clippy::cast_possible_truncation,
@@ -321,11 +452,13 @@ macro_rules! impl_position_getters_as_resizable {
         let (x, y, width, height) = match direction {
           TilingDirection::Vertical => {
             let available_height = parent_rect.height() - gap_total;
-            let lengths = $crate::traits::distribute_tile_lengths(
-              available_height,
-              &weights,
-              &min_lengths,
-            );
+            let lengths =
+              $crate::traits::distribute_tile_lengths_with_bounds(
+                available_height,
+                &weights,
+                &min_lengths,
+                &max_lengths,
+              );
             let offset: i32 = lengths[..my_index].iter().sum::<i32>()
               + inner_gap * my_index as i32;
             (
@@ -337,11 +470,13 @@ macro_rules! impl_position_getters_as_resizable {
           }
           TilingDirection::Horizontal => {
             let available_width = parent_rect.width() - gap_total;
-            let lengths = $crate::traits::distribute_tile_lengths(
-              available_width,
-              &weights,
-              &min_lengths,
-            );
+            let lengths =
+              $crate::traits::distribute_tile_lengths_with_bounds(
+                available_width,
+                &weights,
+                &min_lengths,
+                &max_lengths,
+              );
             let offset: i32 = lengths[..my_index].iter().sum::<i32>()
               + inner_gap * my_index as i32;
             (
@@ -369,7 +504,10 @@ mod tests {
     test_utils::{
       MOCK_MONITOR_HEIGHT, MOCK_MONITOR_WIDTH, MOCK_TASKBAR_HEIGHT,
     },
-    traits::{PositionGetters, TilingDirectionGetters},
+    traits::{
+      PositionGetters, TilingDirectionGetters, TilingSizeGetters,
+      WindowGetters,
+    },
   };
 
   /// Default `accordion_padding` of `GapsConfig`.
@@ -492,10 +630,11 @@ mod tests {
 
   #[test]
   fn distribute_tile_lengths_unconstrained_equal_thirds() {
-    let lengths = super::distribute_tile_lengths(
+    let lengths = super::distribute_tile_lengths_with_bounds(
       1868,
       &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
       &[0, 0, 0],
+      &[],
     );
     assert_eq!(lengths.iter().sum::<i32>(), 1868);
     assert!(lengths.iter().all(|&l| (622..=623).contains(&l)));
@@ -503,30 +642,33 @@ mod tests {
 
   #[test]
   fn distribute_tile_lengths_respects_single_min_constraint() {
-    let lengths = super::distribute_tile_lengths(
+    let lengths = super::distribute_tile_lengths_with_bounds(
       1868,
       &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
       &[800, 0, 0],
+      &[],
     );
     assert_eq!(lengths, vec![800, 534, 534]);
   }
 
   #[test]
   fn distribute_tile_lengths_respects_multiple_min_constraints() {
-    let lengths = super::distribute_tile_lengths(
+    let lengths = super::distribute_tile_lengths_with_bounds(
       1868,
       &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
       &[800, 700, 0],
+      &[],
     );
     assert_eq!(lengths, vec![800, 700, 368]);
   }
 
   #[test]
   fn distribute_tile_lengths_handles_over_constrained_sum() {
-    let lengths = super::distribute_tile_lengths(
+    let lengths = super::distribute_tile_lengths_with_bounds(
       1868,
       &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
       &[900, 900, 900],
+      &[],
     );
     assert_eq!(lengths.iter().sum::<i32>(), 1868);
     assert!(lengths.iter().all(|&l| l > 0));
@@ -534,8 +676,70 @@ mod tests {
 
   #[test]
   fn distribute_tile_lengths_preserves_unequal_unconstrained_weights() {
-    let lengths =
-      super::distribute_tile_lengths(1000, &[0.5, 0.25, 0.25], &[0, 0, 0]);
+    let lengths = super::distribute_tile_lengths_with_bounds(
+      1000,
+      &[0.5, 0.25, 0.25],
+      &[0, 0, 0],
+      &[],
+    );
     assert_eq!(lengths, vec![500, 250, 250]);
+  }
+
+  #[test]
+  fn distribute_tile_lengths_with_bounds_redistributes_from_max_limited_tile(
+  ) {
+    let lengths = super::distribute_tile_lengths_with_bounds(
+      1800,
+      &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+      &[0, 0, 0],
+      &[Some(400), None, None],
+    );
+    assert_eq!(lengths, vec![400, 700, 700]);
+  }
+
+  #[test]
+  fn distribute_tile_lengths_with_bounds_handles_mixed_min_and_max() {
+    let lengths = super::distribute_tile_lengths_with_bounds(
+      1500,
+      &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+      &[800, 0, 0],
+      &[None, None, Some(300)],
+    );
+    assert_eq!(lengths, vec![800, 400, 300]);
+  }
+
+  #[test]
+  fn distribute_tile_lengths_with_bounds_caps_all_max_limited_tiles() {
+    let lengths = super::distribute_tile_lengths_with_bounds(
+      1800,
+      &[0.5, 0.5],
+      &[0, 0],
+      &[Some(500), Some(600)],
+    );
+    assert_eq!(lengths, vec![500, 600]);
+  }
+
+  #[test]
+  fn max_tiling_length_propagates_across_splits() {
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    w1.update_native_properties(|p| p.max_tiling_width = Some(500));
+    w2.update_native_properties(|p| p.max_tiling_width = Some(600));
+    let split = crate::models::SplitContainer::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![w1.clone().into(), w2.clone().into()])
+      .call();
+    assert_eq!(
+      super::max_tiling_length(&w1.into(), &TilingDirection::Horizontal),
+      Some(500)
+    );
+    let inner_h = split.inner_gaps().map_or(0, |(h, _)| h);
+    assert_eq!(
+      super::max_tiling_length(
+        &split.into(),
+        &TilingDirection::Horizontal
+      ),
+      Some(1100 + inner_h)
+    );
   }
 }

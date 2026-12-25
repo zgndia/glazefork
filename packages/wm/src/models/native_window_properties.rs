@@ -16,6 +16,8 @@ pub struct NativeWindowProperties {
   pub shadow_borders: RectDelta,
   pub min_tiling_width: Option<i32>,
   pub min_tiling_height: Option<i32>,
+  pub max_tiling_width: Option<i32>,
+  pub max_tiling_height: Option<i32>,
 }
 
 impl TryFrom<&NativeWindow> for NativeWindowProperties {
@@ -35,6 +37,8 @@ impl TryFrom<&NativeWindow> for NativeWindowProperties {
       shadow_borders: native_window.shadow_borders()?,
       min_tiling_width: None,
       min_tiling_height: None,
+      max_tiling_width: None,
+      max_tiling_height: None,
     })
   }
 }

@@ -43,7 +43,7 @@ use crate::{
     handle_window_focused, handle_window_hidden,
     handle_window_minimize_ended, handle_window_minimized,
     handle_window_moved_or_resized, handle_window_shown,
-    handle_window_title_changed,
+    handle_window_title_changed, observe_tiling_size_limits,
   },
   ipc_server::IpcServer,
   models::{Container, WorkspaceTarget},
@@ -820,6 +820,54 @@ impl WindowManager {
         Ok(())
       }
     }
+  }
+
+  /// Inspects a window's actual OS frame once its `Move` animation
+  /// finishes naturally, recovering any clamped size-limit
+  /// `EVENT_OBJECT_LOCATIONCHANGE` that was dropped while animating.
+  #[cfg(target_os = "windows")]
+  pub fn handle_move_animation_finished(
+    &mut self,
+    window_id: wm_platform::WindowId,
+    config: &UserConfig,
+  ) -> anyhow::Result<()> {
+    let state = &mut self.state;
+    if state.is_paused || state.animations.is_move_active(window_id) {
+      return Ok(());
+    }
+
+    let Some(window) = state
+      .windows()
+      .into_iter()
+      .find(|window| window.native().id() == window_id)
+    else {
+      return Ok(());
+    };
+
+    if window.state() != WindowState::Tiling
+      || window.display_state() != wm_common::DisplayState::Shown
+      || window.active_drag().is_some()
+      || window.native().is_minimized().unwrap_or(false)
+      || window.native().is_maximized().unwrap_or(false)
+    {
+      return Ok(());
+    }
+
+    let Ok(frame_position) = window.native().frame() else {
+      return Ok(());
+    };
+
+    window.update_native_properties(|properties| {
+      properties.frame = frame_position.clone();
+    });
+
+    if observe_tiling_size_limits(&window, &frame_position, state)
+      && state.pending_sync.has_changes()
+    {
+      platform_sync(state, config)?;
+    }
+
+    Ok(())
   }
 
   /// Runs cleanup tasks when the WM is exiting.

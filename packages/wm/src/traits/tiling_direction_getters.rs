@@ -17,6 +17,13 @@ pub trait TilingDirectionGetters: CommonGetters {
   /// Sets how the container's tiling children are arranged.
   fn set_tiling_layout(&self, tiling_layout: TilingLayout);
 
+  /// Whether this container was automatically switched to accordion due to
+  /// size-limit saturation and may revert to tiles once space frees up.
+  fn is_auto_accordion(&self) -> bool;
+
+  /// Marks or clears whether the current accordion layout is automatic.
+  fn set_auto_accordion(&self, auto_accordion: bool);
+
   /// Traverses down a container in search of a descendant in the given
   /// direction. For example, for `Direction::Right`, get the right-most
   /// container.
@@ -80,6 +87,14 @@ macro_rules! impl_tiling_direction_getters {
 
       fn set_tiling_layout(&self, tiling_layout: TilingLayout) {
         self.0.borrow_mut().tiling_layout = tiling_layout;
+      }
+
+      fn is_auto_accordion(&self) -> bool {
+        self.0.borrow().auto_accordion
+      }
+
+      fn set_auto_accordion(&self, auto_accordion: bool) {
+        self.0.borrow_mut().auto_accordion = auto_accordion;
       }
     }
   };

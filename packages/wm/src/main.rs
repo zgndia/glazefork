@@ -150,6 +150,12 @@ async fn start_wm(
   let mut wm = WindowManager::new(&mut config, dispatcher.clone())?;
 
   #[cfg(target_os = "windows")]
+  let (move_finished_tx, mut move_finished_rx) =
+    tokio::sync::mpsc::unbounded_channel();
+  #[cfg(target_os = "windows")]
+  wm.state.animations.set_move_finished_tx(move_finished_tx);
+
+  #[cfg(target_os = "windows")]
   let mut border_manager = if config.value.borders.enabled {
     match wm_platform::BorderManager::start(config.value.borders.clone()) {
       Ok(manager) => Some(manager),
@@ -269,6 +275,10 @@ async fn start_wm(
       Some(event) = window_listener.next_event() => {
         tracing::debug!("Received window event: {:?}", event);
         wm.process_event(PlatformEvent::Window(event), &mut config)
+      },
+      #[cfg(target_os = "windows")]
+      Some(window_id) = move_finished_rx.recv() => {
+        wm.handle_move_animation_finished(window_id, &config)
       },
       Some(()) = display_listener.next_event() => {
         tracing::debug!("Received display settings changed event.");

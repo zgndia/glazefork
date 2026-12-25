@@ -1,5 +1,6 @@
 mod attach_container;
 mod detach_container;
+mod enforce_size_limits;
 mod flatten_child_split_containers;
 mod flatten_split_container;
 mod focus_container_by_id;
@@ -14,6 +15,7 @@ mod wrap_in_split_container;
 
 pub use attach_container::*;
 pub use detach_container::*;
+pub use enforce_size_limits::*;
 pub use flatten_child_split_containers::*;
 pub use flatten_split_container::*;
 pub use focus_container_by_id::*;

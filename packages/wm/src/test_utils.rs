@@ -134,6 +134,8 @@ impl NativeWindowProperties {
       shadow_borders: mock_border_delta(),
       min_tiling_width: None,
       min_tiling_height: None,
+      max_tiling_width: None,
+      max_tiling_height: None,
     }
   }
 }

@@ -97,15 +97,17 @@ fn apply_tiling_layout(
     });
   }
 
-  if let Some(layout) =
-    layout.filter(|layout| *layout != direction_container.tiling_layout())
-  {
-    direction_container.set_tiling_layout(layout.clone());
+  if let Some(layout) = layout {
+    // Explicit layout commands take ownership away from auto-accordion.
+    direction_container.set_auto_accordion(false);
+    if layout != direction_container.tiling_layout() {
+      direction_container.set_tiling_layout(layout.clone());
 
-    state.emit_event(WmEvent::TilingLayoutChanged {
-      direction_container: direction_container.to_dto()?,
-      new_tiling_layout: layout,
-    });
+      state.emit_event(WmEvent::TilingLayoutChanged {
+        direction_container: direction_container.to_dto()?,
+        new_tiling_layout: layout,
+      });
+    }
   }
 
   let workspace =

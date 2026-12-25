@@ -79,9 +79,25 @@ pub fn unmanage_window(
       .find(|ancestor| !ancestor.is_detached())
       .context("No ancestor to redraw.")?;
 
-    state
-      .pending_sync
-      .queue_containers_to_redraw(ancestor_to_redraw.tiling_children());
+    if let Some(workspace) = ancestor_to_redraw.workspace() {
+      let layout_changed =
+        crate::commands::container::enforce_size_limits(&workspace, state)
+          .unwrap_or(false);
+      if layout_changed {
+        state
+          .pending_sync
+          .queue_containers_to_redraw(workspace.tiling_children())
+          .queue_workspace_to_reorder(workspace);
+      } else {
+        state.pending_sync.queue_containers_to_redraw(
+          ancestor_to_redraw.tiling_children(),
+        );
+      }
+    } else {
+      state
+        .pending_sync
+        .queue_containers_to_redraw(ancestor_to_redraw.tiling_children());
+    }
   }
 
   Ok(())
