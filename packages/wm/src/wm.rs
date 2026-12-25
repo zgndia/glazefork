@@ -861,6 +861,33 @@ impl WindowManager {
       properties.frame = frame_position.clone();
     });
 
+    let should_fullscreen = state
+      .nearest_monitor(&window.native())
+      .and_then(|monitor| monitor.displayed_workspace())
+      .is_some_and(|workspace| {
+        window.should_fullscreen(&workspace).unwrap_or(false)
+      });
+    if should_fullscreen {
+      update_window_state(
+        window,
+        WindowState::Fullscreen(FullscreenStateConfig {
+          maximized: false,
+          ..config
+            .value
+            .window_behavior
+            .state_defaults
+            .fullscreen
+            .clone()
+        }),
+        state,
+        config,
+      )?;
+      if state.pending_sync.has_changes() {
+        platform_sync(state, config)?;
+      }
+      return Ok(());
+    }
+
     if observe_tiling_size_limits(&window, &frame_position, state)
       && state.pending_sync.has_changes()
     {

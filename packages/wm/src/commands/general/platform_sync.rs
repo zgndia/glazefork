@@ -45,6 +45,25 @@ use crate::{
 #[cfg(target_os = "windows")]
 use crate::{models::DirectionContainer, traits::TilingSizeGetters};
 
+#[cfg(target_os = "windows")]
+#[allow(clippy::fn_params_excessive_bools)]
+fn should_promote_borderless_fullscreen_on_sync(
+  is_leaving_fullscreen: bool,
+  display_state: &DisplayState,
+  window_state: &WindowState,
+  has_active_drag: bool,
+  is_borderless_fs: bool,
+) -> bool {
+  !is_leaving_fullscreen
+    && is_borderless_fs
+    && *display_state == DisplayState::Shown
+    && !has_active_drag
+    && !matches!(
+      window_state,
+      WindowState::Fullscreen(_) | WindowState::Minimized
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn platform_sync(
   state: &mut WmState,
@@ -53,6 +72,38 @@ pub fn platform_sync(
   #[cfg(target_os = "windows")]
   for window in state.windows_to_redraw() {
     crate::commands::window::unmanage_if_embedded(window, state)?;
+  }
+
+  #[cfg(target_os = "windows")]
+  if !state.pending_sync.is_leaving_fullscreen() {
+    for window in state.windows_to_redraw() {
+      let is_borderless_fs =
+        window.monitor().and_then(|m| m.to_rect().ok()).is_some_and(
+          |mr| is_native_borderless_fullscreen(&window.native(), &mr),
+        );
+      if should_promote_borderless_fullscreen_on_sync(
+        false,
+        &window.display_state(),
+        &window.state(),
+        window.active_drag().is_some(),
+        is_borderless_fs,
+      ) {
+        crate::commands::window::update_window_state(
+          window,
+          WindowState::Fullscreen(wm_common::FullscreenStateConfig {
+            maximized: false,
+            ..config
+              .value
+              .window_behavior
+              .state_defaults
+              .fullscreen
+              .clone()
+          }),
+          state,
+          config,
+        )?;
+      }
+    }
   }
 
   let focused_container =
@@ -2961,12 +3012,13 @@ mod tests {
     outer_to_visible_rect, plan_initial_placement_animation,
     plan_move_animation, resolve_corner_action,
     resolve_proxy_border_color, resolve_transparency_action,
-    should_animate_transparency_transition, should_send_frame_changed,
-    should_settle_initial_placement, should_skip_borderless_reposition,
-    should_skip_transparency, should_trigger_fullscreen_confirm,
-    should_use_proxy_move, stacked_z_orders,
-    workspace_has_active_fullscreen, workspace_has_fullscreen,
-    CornerAction, TransparencyAction,
+    should_animate_transparency_transition,
+    should_promote_borderless_fullscreen_on_sync,
+    should_send_frame_changed, should_settle_initial_placement,
+    should_skip_borderless_reposition, should_skip_transparency,
+    should_trigger_fullscreen_confirm, should_use_proxy_move,
+    stacked_z_orders, workspace_has_active_fullscreen,
+    workspace_has_fullscreen, CornerAction, TransparencyAction,
   };
   use crate::{
     models::{TilingWindow, Workspace},
@@ -3817,5 +3869,71 @@ mod tests {
     assert!(!should_skip_borderless_reposition(true, true, true, true));
     assert!(!should_skip_borderless_reposition(false, false, true, true));
     assert!(!should_skip_borderless_reposition(true, false, false, true));
+  }
+
+  #[test]
+  fn promotes_borderless_fullscreen_on_sync_only_when_safe() {
+    let tiling = WindowState::Tiling;
+    let floating = WindowState::Floating(FloatingStateConfig::default());
+    let fullscreen =
+      WindowState::Fullscreen(FullscreenStateConfig::default());
+    let minimized = WindowState::Minimized;
+
+    assert!(should_promote_borderless_fullscreen_on_sync(
+      false,
+      &DisplayState::Shown,
+      &tiling,
+      false,
+      true
+    ));
+    assert!(should_promote_borderless_fullscreen_on_sync(
+      false,
+      &DisplayState::Shown,
+      &floating,
+      false,
+      true
+    ));
+    assert!(!should_promote_borderless_fullscreen_on_sync(
+      true,
+      &DisplayState::Shown,
+      &tiling,
+      false,
+      true
+    ));
+    assert!(!should_promote_borderless_fullscreen_on_sync(
+      false,
+      &DisplayState::Hidden,
+      &tiling,
+      false,
+      true
+    ));
+    assert!(!should_promote_borderless_fullscreen_on_sync(
+      false,
+      &DisplayState::Shown,
+      &fullscreen,
+      false,
+      true
+    ));
+    assert!(!should_promote_borderless_fullscreen_on_sync(
+      false,
+      &DisplayState::Shown,
+      &minimized,
+      false,
+      true
+    ));
+    assert!(!should_promote_borderless_fullscreen_on_sync(
+      false,
+      &DisplayState::Shown,
+      &tiling,
+      true,
+      true
+    ));
+    assert!(!should_promote_borderless_fullscreen_on_sync(
+      false,
+      &DisplayState::Shown,
+      &tiling,
+      false,
+      false
+    ));
   }
 }

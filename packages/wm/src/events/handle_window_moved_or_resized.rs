@@ -3,11 +3,11 @@ use wm_common::{
   try_warn, ActiveDrag, ActiveDragOperation, DisplayState,
   FloatingStateConfig, FullscreenStateConfig, HideMethod, WindowState,
 };
-#[cfg(target_os = "windows")]
-use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "macos")]
-use wm_platform::{LengthValue, MouseButton, RectDelta};
-use wm_platform::{NativeWindow, Rect};
+use wm_platform::{LengthValue, MouseButton};
+use wm_platform::{NativeWindow, Rect, RectDelta};
+#[cfg(target_os = "windows")]
+use wm_platform::{NativeWindowWindowsExt, WS_CAPTION};
 
 use crate::{
   animations::AnimationKind,
@@ -56,19 +56,43 @@ pub fn handle_window_moved_or_resized(
     {
       let old_is_maximized = window.native_properties().is_maximized;
       let is_maximized = try_warn!(window.native().is_maximized());
+      let is_already_fullscreen =
+        matches!(window.state(), WindowState::Fullscreen(_));
+      let nearest_monitor = state.nearest_monitor(&window.native());
       #[cfg(target_os = "windows")]
-      let became_borderless_fs = state
-        .nearest_monitor(&window.native())
-        .and_then(|m| m.to_rect().ok())
-        .is_some_and(|mr| {
-          crate::commands::general::is_native_borderless_fullscreen(
-            &window.native(),
-            &mr,
-          )
-        });
+      let became_borderless_fs = !is_already_fullscreen
+        && nearest_monitor
+          .as_ref()
+          .and_then(|m| m.to_rect().ok())
+          .is_some_and(|mr| {
+            crate::commands::general::is_native_borderless_fullscreen(
+              &window.native(),
+              &mr,
+            )
+          });
       #[cfg(not(target_os = "windows"))]
       let became_borderless_fs = false;
-      if old_is_maximized == is_maximized && !became_borderless_fs {
+      let became_fs = old_is_maximized == is_maximized && {
+        if is_already_fullscreen {
+          false
+        } else if became_borderless_fs {
+          true
+        } else {
+          let frame = window.native().frame().ok();
+          let workspace_rect = nearest_monitor
+            .as_ref()
+            .and_then(Monitor::displayed_workspace)
+            .and_then(|ws| ws.max_workspace_rect().ok());
+          should_cancel_move_for_fullscreen(
+            is_already_fullscreen,
+            became_borderless_fs,
+            frame.as_ref(),
+            &window.border_delta(),
+            workspace_rect.as_ref(),
+          )
+        }
+      };
+      if old_is_maximized == is_maximized && !became_fs {
         return Ok(());
       }
 
@@ -143,14 +167,19 @@ pub fn handle_window_moved_or_resized(
     // Maximized windows temporarily have 0 shadow borders, in which case
     // we should use its previous value for redraws.
     #[cfg(target_os = "windows")]
-    {
+    let shadow_borders_changed = {
+      let old_shadow_borders = window.native_properties().shadow_borders;
       let shadow_borders = try_warn!(window.native().shadow_borders());
       if !is_maximized {
         window.update_native_properties(|properties| {
-          properties.shadow_borders = shadow_borders;
+          properties.shadow_borders = shadow_borders.clone();
         });
       }
-    }
+      !is_maximized
+        && !shadow_borders_equal(&shadow_borders, &old_shadow_borders)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let shadow_borders_changed = false;
 
     let is_minimized = try_warn!(window.native().is_minimized());
 
@@ -407,13 +436,115 @@ pub fn handle_window_moved_or_resized(
       WindowState::Tiling
         if window.display_state() == DisplayState::Shown =>
       {
-        observe_tiling_size_limits(&window, &frame_position, state);
+        #[cfg(target_os = "windows")]
+        let should_observe = {
+          let is_valid = window.native().is_valid();
+          let is_borderless_fs = is_valid
+            && nearest_monitor.to_rect().is_ok_and(|mr| {
+              crate::commands::general::is_native_borderless_fullscreen(
+                &window.native(),
+                &mr,
+              )
+            });
+          can_observe_tiling_size_limits(
+            is_valid,
+            !is_valid || window.native().has_window_style(WS_CAPTION),
+            !is_valid || window.native().is_resizable().unwrap_or(true),
+            shadow_borders_changed,
+            is_borderless_fs,
+          )
+        };
+        #[cfg(not(target_os = "windows"))]
+        let should_observe = can_observe_tiling_size_limits(
+          false,
+          true,
+          true,
+          shadow_borders_changed,
+          false,
+        );
+        if should_observe {
+          observe_tiling_size_limits(&window, &frame_position, state);
+        }
       }
       WindowState::Tiling | WindowState::Minimized => {}
     }
   }
 
   Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn shadow_borders_equal(a: &RectDelta, b: &RectDelta) -> bool {
+  a.left.to_px(0, None) == b.left.to_px(0, None)
+    && a.top.to_px(0, None) == b.top.to_px(0, None)
+    && a.right.to_px(0, None) == b.right.to_px(0, None)
+    && a.bottom.to_px(0, None) == b.bottom.to_px(0, None)
+}
+
+fn should_cancel_move_for_fullscreen(
+  is_already_fullscreen: bool,
+  became_borderless_fs: bool,
+  frame: Option<&Rect>,
+  border_delta: &RectDelta,
+  workspace_rect: Option<&Rect>,
+) -> bool {
+  if is_already_fullscreen {
+    return false;
+  }
+
+  if became_borderless_fs {
+    return true;
+  }
+
+  frame.zip(workspace_rect).is_some_and(|(frame, ws_rect)| {
+    frame
+      .apply_delta(&border_delta.inverse(), None)
+      .inset(1)
+      .contains_rect(ws_rect)
+  })
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+fn can_observe_tiling_size_limits(
+  is_valid_native: bool,
+  has_caption: bool,
+  is_resizable: bool,
+  shadow_borders_changed: bool,
+  is_borderless_fs: bool,
+) -> bool {
+  if shadow_borders_changed || is_borderless_fs {
+    return false;
+  }
+
+  if is_valid_native && (!has_caption || !is_resizable) {
+    return false;
+  }
+
+  true
+}
+
+#[cfg(target_os = "windows")]
+fn is_native_window_observable(window: &WindowContainer) -> bool {
+  if !window.native().is_valid() {
+    return true;
+  }
+
+  let is_borderless_fs = window
+    .monitor()
+    .and_then(|m| m.to_rect().ok())
+    .is_some_and(|mr| {
+      crate::commands::general::is_native_borderless_fullscreen(
+        &window.native(),
+        &mr,
+      )
+    });
+  can_observe_tiling_size_limits(
+    true,
+    window.native().has_window_style(WS_CAPTION),
+    window.native().is_resizable().unwrap_or(true),
+    false,
+    is_borderless_fs,
+  )
 }
 
 /// Compares `frame_position` against `window`'s expected tiled rect,
@@ -429,6 +560,11 @@ pub fn observe_tiling_size_limits(
   if window.state() != WindowState::Tiling
     || window.display_state() != DisplayState::Shown
   {
+    return false;
+  }
+
+  #[cfg(target_os = "windows")]
+  if !is_native_window_observable(window) {
     return false;
   }
 
@@ -498,11 +634,21 @@ pub fn observe_tiling_size_limits(
   });
 
   if let Some(workspace) = window.workspace() {
+    let before_rects: Vec<_> = workspace
+      .tiling_children()
+      .map(|child| (child.id(), child.to_rect().ok()))
+      .collect();
     let layout_changed =
       enforce_size_limits(&workspace, state).unwrap_or(false);
-    state
-      .pending_sync
-      .queue_containers_to_redraw(workspace.tiling_children());
+    let after_rects: Vec<_> = workspace
+      .tiling_children()
+      .map(|child| (child.id(), child.to_rect().ok()))
+      .collect();
+    if layout_changed || after_rects != before_rects {
+      state
+        .pending_sync
+        .queue_containers_to_redraw(workspace.tiling_children());
+    }
     if layout_changed {
       state.pending_sync.queue_workspace_to_reorder(workspace);
     }
@@ -929,5 +1075,109 @@ mod tests {
     ));
     assert_eq!(workspace.tiling_direction(), TilingDirection::Vertical);
     assert!(!state.pending_sync.containers_to_redraw().is_empty());
+  }
+
+  #[test]
+  fn can_observe_tiling_size_limits_rejects_fullscreen_transitions() {
+    assert!(super::can_observe_tiling_size_limits(
+      true, true, true, false, false
+    ));
+    // Mock windows (`is_valid_native == false`) remain observable.
+    assert!(super::can_observe_tiling_size_limits(
+      false, false, false, false, false
+    ));
+    assert!(!super::can_observe_tiling_size_limits(
+      true, false, true, false, false
+    ));
+    assert!(!super::can_observe_tiling_size_limits(
+      true, true, false, false, false
+    ));
+    assert!(!super::can_observe_tiling_size_limits(
+      true, true, true, true, false
+    ));
+    assert!(!super::can_observe_tiling_size_limits(
+      true, true, true, false, true
+    ));
+  }
+
+  #[test]
+  fn observe_tiling_size_limits_skips_redraw_for_solo_window() {
+    use tokio::sync::mpsc;
+    use wm_common::{GapsConfig, TilingDirection};
+    use wm_platform::Dispatcher;
+
+    use crate::{
+      commands::container::attach_container,
+      models::{Monitor, TilingWindow, WindowContainer, Workspace},
+      traits::PositionGetters,
+      wm_state::WmState,
+    };
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+
+    let solo = TilingWindow::mock().call();
+    let workspace = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .gaps_config(GapsConfig::default())
+      .tiling_containers(vec![solo.clone().into()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![workspace]).call();
+    attach_container(
+      &monitor.into(),
+      &state.root_container.clone().into(),
+      None,
+    )
+    .expect("attach monitor");
+
+    let rect = solo.to_rect().expect("solo rect");
+    // Simulate a +7px height jump from losing invisible shadow borders.
+    let jumped =
+      Rect::from_xy(rect.x(), rect.y(), rect.width(), rect.height() + 7);
+    let solo_wc: WindowContainer = solo.into();
+    assert!(super::observe_tiling_size_limits(
+      &solo_wc, &jumped, &mut state
+    ));
+    assert!(state.pending_sync.containers_to_redraw().is_empty());
+  }
+
+  #[test]
+  fn should_cancel_move_for_fullscreen_handles_frame_and_borderless() {
+    use wm_platform::RectDelta;
+
+    let ws_rect = Rect::from_xy(14, 54, 1892, 1012);
+    let fs_frame = Rect::from_xy(0, 0, 1920, 1080);
+    let tiled_frame = Rect::from_xy(14, 54, 940, 1012);
+    let border_delta = RectDelta::zero();
+
+    assert!(super::should_cancel_move_for_fullscreen(
+      false,
+      true,
+      Some(&tiled_frame),
+      &border_delta,
+      Some(&ws_rect),
+    ));
+    assert!(super::should_cancel_move_for_fullscreen(
+      false,
+      false,
+      Some(&fs_frame),
+      &border_delta,
+      Some(&ws_rect),
+    ));
+    assert!(!super::should_cancel_move_for_fullscreen(
+      false,
+      false,
+      Some(&tiled_frame),
+      &border_delta,
+      Some(&ws_rect),
+    ));
+    assert!(!super::should_cancel_move_for_fullscreen(
+      true,
+      true,
+      Some(&fs_frame),
+      &border_delta,
+      Some(&ws_rect),
+    ));
   }
 }
