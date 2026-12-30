@@ -34,10 +34,10 @@ pub trait TilingSizeGetters: CommonGetters {
     Ok((
       gaps_config
         .inner_gap
-        .to_px(monitor_rect.height(), Some(scale_factor)),
+        .to_px(monitor_rect.width(), Some(scale_factor)),
       gaps_config
         .inner_gap
-        .to_px(monitor_rect.width(), Some(scale_factor)),
+        .to_px(monitor_rect.height(), Some(scale_factor)),
     ))
   }
 
@@ -135,4 +135,35 @@ macro_rules! impl_tiling_size_getters {
       }
     }
   };
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::GapsConfig;
+  use wm_platform::{LengthUnit, LengthValue, Rect};
+
+  use super::TilingSizeGetters;
+  use crate::models::{Monitor, TilingWindow, Workspace};
+
+  #[test]
+  fn inner_gaps_scale_horizontal_with_width_and_vertical_with_height() {
+    let gaps_config = GapsConfig {
+      inner_gap: LengthValue {
+        amount: 0.05,
+        unit: LengthUnit::Percentage,
+      },
+      ..GapsConfig::default()
+    };
+
+    let window = TilingWindow::mock().gaps_config(gaps_config).call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![window.clone().into()])
+      .call();
+    let _monitor = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 1920, 1080))
+      .workspaces(vec![workspace])
+      .call();
+
+    assert_eq!(window.inner_gaps().unwrap(), (96, 54));
+  }
 }
